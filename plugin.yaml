@@ -1,0 +1,72 @@
+name: feishu-card2
+label: Feishu Card 2.0
+kind: platform
+manifest_version: 2
+api_version: 1
+version: 0.1.0
+license: MIT
+description: Full Feishu/Lark Card JSON 2.0 & CardKit v1 streaming adapter for Hermes Agent
+tags: [gateway, feishu, lark, card2]
+
+provides_hooks:
+  - pre_llm_call
+  - pre_tool_call
+  - post_tool_call
+  - on_stream_start
+  - on_stream_delta
+  - on_stream_end
+
+requires_env:
+  - name: FEISHU_CARD2_APP_ID
+    description: "飞书/Lark 自建应用 App ID"
+    prompt: "Feishu App ID"
+    password: false
+  - name: FEISHU_CARD2_APP_SECRET
+    description: "飞书/Lark 自建应用 App Secret"
+    prompt: "Feishu App Secret"
+    password: true
+
+optional_env:
+  - name: FEISHU_CARD2_DOMAIN
+    description: "开放平台区域：feishu（国内 open.feishu.cn）或 lark（国际 open.larksuite.com），默认 feishu"
+    prompt: "Domain (feishu/lark)"
+    password: false
+  - name: FEISHU_CARD2_HOME_CHANNEL
+    description: "Cron 定时任务默认投递的 chat_id"
+    prompt: "Home chat_id (optional)"
+    password: false
+  - name: FEISHU_CARD2_ALLOWED_USERS
+    description: "允许对话的用户 open_id 列表（逗号分隔）"
+    prompt: "Allowed user open_ids"
+    password: false
+  - name: FEISHU_CARD2_ALLOW_ALL_USERS
+    description: "是否允许所有私聊用户访问（true/false，默认 false）"
+    prompt: "Allow all DM users (true/false)"
+    password: false
+  - name: FEISHU_CARD2_GROUP_ALLOWED_CHATS
+    description: "允许响应的群聊 chat_id 列表（逗号分隔）"
+    prompt: "Allowed group chat_ids"
+    password: false
+
+config_schema:
+  streaming_enabled:
+    type: bool
+    default: true
+    label: "启用 CardKit 流式卡片"
+    description: "关闭后直接发送静态 Card 2.0 卡片"
+  show_thinking:
+    type: bool
+    default: true
+    label: "显示思考过程折叠区"
+  show_tool_timeline:
+    type: bool
+    default: true
+    label: "显示工具调用进度"
+  throttle_ms:
+    type: int
+    default: 200
+    label: "流式正文刷新节流（毫秒）"
+  require_mention_in_group:
+    type: bool
+    default: true
+    label: "群聊需 @机器人触发"

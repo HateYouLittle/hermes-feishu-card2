@@ -1,27 +1,125 @@
 # hermes-feishu-card2
 
-面向 **Hermes Agent（v0.23+）** 的独立第三方飞书（Feishu / Lark）**Card JSON 2.0 + CardKit v1** 渠道插件项目。
+[Hermes Agent](https://github.com/NousResearch/hermes-agent) 的独立第三方 **飞书 / Lark Card JSON 2.0 & CardKit v1 流式渠道插件**（Manifest v2，插件 ID `feishu-card2`，注册平台名 `feishu_card2`）。
 
-本项目当前处于**设计定稿阶段（Design-Only）**，仅包含完整的开发实施方案与协议规范，供 Antigravity 等研发 Agent 直接按阶段落地编码与验证。
+本插件完全遵循 Hermes 公开插件 API（`plugin_api.json` 白名单），无需修改 Hermes 核心源码即可安装启用。
 
-## 核心目标
+---
 
-1. **零侵入独立插件**：遵循 Hermes `kind: platform` 平台插件规范（`manifest_version: 2`），不修改任何 Hermes 核心源码，不导入私有内部模块，可通过 `hermes plugins validate` 与 `hermes plugins doctor`。
-2. **全量适配飞书 Card 2.0**：
-   - 使用 CardKit v1 流式接口替代 `im.v1.message.update`，彻底消除 20 次编辑上限（`230072`）与灰色“已编辑”标签。
-   - 在单张流式卡片内聚合思考过程（`collapsible_panel`）、工具调用 Timeline 与正文输出，并内置 30 KB / 200 元素 / 5 Table 预算保护与三级降级。
-   - 原生卡片化承载 Hermes 的高危命令审批、Clarify 澄清提问、模型/选项选择器、Slash 确认命令与自定义表单（`form_value`）回传。
-   - 支持单聊、群聊（`@mention` 策略）、话题回复、多模态附件以及脱离 Gateway 进程的 Cron / `hermes send` 独立投递。
+## 核心特性
 
-## 文档导航
+- **CardKit v1 原生流式打字机卡片**：基于 `POST /open-apis/cardkit/v1/cards` + `PUT .../content` + `PATCH .../settings`，按节流窗口刷新全量分段正文，自动删除占位节点，关闭流式时保证写入 `summary.content`（防 `99992402`）。
+- **按需思考与工具折叠面板**：默认不渲染空 `thinking_panel`，仅当实际收到 `on_stream_delta(delta_type="reasoning")` 或 `pre_tool_call` / `post_tool_call` 时动态 `POST .../elements` 插入折叠面板，并通过 `gateway.session_context.get_session_env` + `surface` 严格隔离跨平台串台。
+- **Card JSON 2.0 预算保护与自动拆卡**：
+  - 统一使用 `config.width_mode: "fill"`（杜绝 `wide_screen_mode` 引发 `230099`）。
+  - 表格数超过 5 张自动降级第 6 张及以后为对齐代码块（防 `11310`）。
+  - 单卡超 **28 KB** 或 **180 元素** 时按 Markdown 边界拆卡（自动闭合/重开代码块 fence 并更新 `segment_start_offset`），不可恢复时三级降级到静态 Card 2.0 或纯文本。
+- **完整交互卡片（3 秒内同步替换）**：
+  - 高危命令审批（`允许一次` / `本会话允许` / `始终允许` / `拒绝`）。
+  - Clarify 单选、自定义文本追问与多选表单（顶层 `form`）。
+  - 分页模型选择器与通用选项选择器。
+  - 自定义 Card 2.0 按钮与 `form_value` 表单转发（去前导 `/` 防命令注入，合法使用 `open_message_id` 锚点）。
+- **多模态与 Cron 独立投递**：支持入站图片/富文本/文件/语音下载缓存、SSRF 安全外链图片拉取（`platform_http_client`）、以及 `standalone_send` Cron Card 2.0 卡片投递。
 
-| 文档 | 内容说明 |
-| --- | --- |
-| [`docs/development-plan.md`](docs/development-plan.md) | 完整开发实施方案：系统架构、目录规划、Hermes 公开 API 契约、状态机、分阶段任务拆解（Phase 1–5）与验收清单 |
-| [`docs/card-protocol-spec.md`](docs/card-protocol-spec.md) | 飞书 CardKit v1 与 Card JSON 2.0 协议规范：API 调用序列、硬约束预算表、已验证错误码处理与 6 类标准卡片模板 |
+---
 
-## 交给 Antigravity 开工前的说明
+## 模块结构
 
-- 请严格按 [`docs/development-plan.md`](docs/development-plan.md) 中的 Phase 顺序推进，每完成一个 Phase 先跑通对应单测与 `hermes plugins doctor` / `hermes plugins validate`，再进入下一阶段。
-- 严禁在代码中硬编码任何凭据或使用 `os.getenv` 读取平台密钥；所有凭据必须走 Hermes 的 `get_scoped_secret` / `extra_or_secret` 以兼容多 Profile 复用网关。
-- 严禁修改 Hermes 安装目录源码；若在接入过程中发现 Hermes 公开接口缺失，请先记录并提报，不要私自 monkey-patch。
+- [`plugin.yaml`](plugin.yaml) / [`pyproject.toml`](pyproject.toml)：Manifest v2 声明与依赖上限声明（`lark-oapi>=1.6.8,<2`）
+- [`__init__.py`](__init__.py)：轻量 `register(ctx)` 入口（无顶层 SDK 重导入）
+- [`config.py`](config.py)：接入凭据（`extra_or_secret`）与 `config_schema` 展示开关分离解析
+- [`transport.py`](transport.py)：`lark-oapi` 异步 REST 封装、`/open-apis/bot/v3/info` 探针与后台线程 WebSocket 长连接
+- [`adapter.py`](adapter.py)：`FeishuCard2Adapter`（收发、群 `@mention` 过滤、话题锚定、原生流式、交互卡片与媒体方法）
+- [`card_budget.py`](card_budget.py)：Schema 2.0 校验、代码块清洗、5 表格上限降级、28 KB / 180 元素预算与 Markdown-aware 拆卡
+- [`card_builder.py`](card_builder.py)：流式卡、思考工具折叠块、静态/Cron 卡、审批/Clarify/模型选择器模板
+- [`card_stream.py`](card_stream.py)：单卡 `asyncio.Lock`、单调 `sequence`、10 QPS 令牌桶、分段游标拆卡与错误码自愈
+- [`turn_registry.py`](turn_registry.py)：基于 `get_session_env` 与 `surface` 的 Hook ↔ 流式会话隔离关联表
+- [`card_actions.py`](card_actions.py)：`card.action.trigger` 3 秒同步响应与 `gateway.approval_actor` 越权拦截
+- [`media.py`](media.py)：入站/出站媒体上传下载
+- [`standalone.py`](standalone.py)：Cron / `hermes send` 独立 Card 2.0 投递器
+- [`setup_wizard.py`](setup_wizard.py)：`hermes gateway setup` 交互式配置向导
+- [`scripts/feishu_smoke.py`](scripts/feishu_smoke.py)：离线 Schema 检验（`--dry-run`）与真实群聊冒烟脚本
+
+---
+
+## 飞书开放平台准备
+
+1. 在[飞书开放平台](https://open.feishu.cn/)（或 [Lark](https://open.larksuite.com/)）创建企业自建应用，启用**机器人**能力。
+2. 建议开通应用权限：
+   - `im:message`、`im:message:send_as_bot`、`im:message:readonly`、`im:message.group_at_msg:readonly`、`im:message.p2p_msg:readonly`
+   - `im:resource`（收发图片/文件/语音）
+   - `im:chat:readonly`（查询群名称/类型）
+   - `cardkit:card:write`、`cardkit:card:read`（CardKit v1 流式卡片必需）
+3. 在「事件与回调」中选择 **使用长连接接收事件（WebSocket）**：
+   - 订阅事件：`im.message.receive_v1`
+   - 订阅回调：`card.action.trigger`
+4. 发布应用版本使权限与事件订阅生效。
+
+---
+
+## 安装与配置
+
+### 1. 运行交互配置向导
+
+```bash
+hermes gateway setup
+```
+
+选择 **Feishu Card 2.0 (`feishu_card2`)** 后依次输入：
+- `FEISHU_CARD2_APP_ID` / `FEISHU_CARD2_APP_SECRET`
+- `FEISHU_CARD2_DOMAIN`（`feishu` 或 `lark`）
+- `FEISHU_CARD2_ALLOWED_USERS` / `FEISHU_CARD2_ALLOW_ALL_USERS` / `FEISHU_CARD2_GROUP_ALLOWED_CHATS`
+- `FEISHU_CARD2_HOME_CHANNEL`（用于 `hermes cron run` 与 `hermes send --deliver feishu_card2`）
+
+### 2. 调整插件卡片开关（`config_schema`）
+
+```bash
+hermes config set plugins.entries.feishu-card2.settings.streaming_enabled true
+hermes config set plugins.entries.feishu-card2.settings.show_thinking true
+hermes config set plugins.entries.feishu-card2.settings.show_tool_timeline true
+hermes config set plugins.entries.feishu-card2.settings.throttle_ms 200
+hermes config set plugins.entries.feishu-card2.settings.require_mention_in_group true
+```
+
+> 若要在思考折叠区中实时接收模型推理增量，请确认宿主配置开启：
+> ```bash
+> hermes config set plugins.stream_reasoning_deltas true
+> ```
+
+---
+
+## 开发测试与冒烟验证
+
+```bash
+# 插件目录静态规范与公开 API 白名单检查
+hermes plugins validate .
+hermes plugins doctor . --ci
+
+# 离线单元测试
+hermes --run-module unittest discover -s tests -p "test_*.py" -v
+
+# 离线 Schema / 预算 / 拆卡自检（无需凭据）
+python scripts/feishu_smoke.py --dry-run
+
+# 真实飞书测试群端到端冒烟
+FEISHU_E2E_APP_ID=cli_xxx \
+FEISHU_E2E_APP_SECRET=xxx \
+FEISHU_E2E_CHAT_ID=oc_xxx \
+  python scripts/feishu_smoke.py --scenario all
+```
+
+---
+
+## 常见飞书错误码排查
+
+| 错误码 | 原因说明 | 插件内建处理 / 排查建议 |
+| --- | --- | --- |
+| `230099` | Card 2.0 中出现了旧版 1.0 `wide_screen_mode` | `card_budget.sanitize_card_schema2` 自动清理并强制 `width_mode: "fill"` |
+| `11310` | 单张卡片内 Markdown 表格超过 5 个 | 自动保留前 5 个表格，第 6 个起转为对齐代码块 |
+| `200860` | 单卡请求体超过 30 KB 平台硬上限 | 按 28 KB 软上限在 Markdown 边界触发分段拆卡（`ROLLOVER`） |
+| `200850` | CardKit 流式模式超时自动关闭 | 自动尝试 `PATCH /settings` 重开流式，失败则封存旧卡并新开续答卡 |
+| `200810` | 应用未开启 `cardkit:card:write` 或被限流 | 自动降级为静态 Card 2.0 或纯文本发送；请核对开放平台权限 |
+| `300317` | 并发更新导致 `sequence` 乱序/重复 | 单卡 `asyncio.Lock` 串行写 + 冲突自动顺延重试 |
+| `99992402` | 关流时 `summary.content` 为空或字段校验失败 | `build_settings_payload` 保证始终写入非空摘要 |
+| `9499` | `DELETE .../elements/:id` 缺少请求体 `sequence` | `card_stream._delete_element_safe` 强制将 `sequence` 置于 JSON 请求体 |
+| `99992354` | 回复锚点传入了非法 `reply_to` message_id | `open_message_id` 为空时不设回复锚点，直接走 `send_message` |

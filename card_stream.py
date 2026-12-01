@@ -1,0 +1,910 @@
+"""CardKit v1 streaming session state machine, throttling, rollover, and fallback."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import re
+import time
+import uuid
+from enum import Enum
+from typing import Any, Awaitable, Callable, Optional
+
+from .card_budget import (
+    find_markdown_split_point,
+    prepare_card_markdown,
+    split_markdown_for_cards,
+)
+from .card_builder import (
+    EL_MD_BODY,
+    EL_STATUS_PLACEHOLDER,
+    EL_THINKING_MD,
+    EL_THINKING_PANEL,
+    EL_TOOLS_MD,
+    build_settings_payload,
+    build_static_card,
+    build_streaming_card,
+    build_thinking_panel_element,
+)
+from .config import (
+    DEFAULT_THINKING_THROTTLE_MS,
+    DEFAULT_THROTTLE_MS,
+    MAX_CARD_BYTES,
+)
+
+logger = logging.getLogger(__name__)
+
+# Known Feishu / CardKit v1 error codes
+ERR_STREAM_TIMEOUT_CLOSED = 200850
+ERR_CARD_PERMISSION_OR_LIMIT = 200810
+ERR_BODY_TOO_LARGE = 200860
+ERR_CARD_SCHEMA_OR_CONTENT = 300309
+ERR_SEQUENCE_CONFLICT = 300317
+
+_PRIMARY_ARG_KEYS = (
+    "command",
+    "cmd",
+    "path",
+    "file_path",
+    "skill_name",
+    "name",
+    "query",
+    "url",
+    "pattern",
+)
+
+_TRAILING_CURSORS = (" ▉", "▉", " ▍", "▍", " ▌", "▌", " ■", "■", " █", "█")
+_TOOL_PROGRESS_LINE_RE = re.compile(
+    r"^(?:[\U0001F300-\U0001FAFF\u2600-\u27BF]|✅|⏳|🔍|💻|📚|🛠️|⚙️|🔧|✍️|🗑️|📁|🔎|🌐|📄|📦|🚀|⚡)\uFE0F?\s+\S+"
+)
+
+
+class StreamState(str, Enum):
+    IDLE = "IDLE"
+    CREATING = "CREATING"
+    STREAMING = "STREAMING"
+    ROLLOVER = "ROLLOVER"
+    FINALIZING = "FINALIZING"
+    FALLBACK_STATIC = "FALLBACK_STATIC"
+    CLOSED = "CLOSED"
+
+
+class AsyncTokenBucket:
+    """Simple per-card async token bucket enforcing <= 10 QPS by default."""
+
+    def __init__(self, rate: float = 10.0, capacity: float = 10.0) -> None:
+        self.rate = max(0.1, float(rate))
+        self.capacity = max(1.0, float(capacity))
+        self.tokens = self.capacity
+        self.updated_at = time.monotonic()
+
+    async def acquire(self) -> None:
+        while True:
+            now = time.monotonic()
+            elapsed = max(0.0, now - self.updated_at)
+            self.tokens = min(self.capacity, self.tokens + elapsed * self.rate)
+            self.updated_at = now
+            if self.tokens >= 1.0:
+                self.tokens -= 1.0
+                return
+            wait_s = (1.0 - self.tokens) / self.rate
+            await asyncio.sleep(min(wait_s, 0.25))
+
+
+def _format_tool_preview(args: Any, max_len: int = 80) -> str:
+    """Extract a readable single-line command/path preview for the collapsible panel."""
+    if args is None:
+        return ""
+    if isinstance(args, dict):
+        chosen = ""
+        for key in _PRIMARY_ARG_KEYS:
+            val = args.get(key)
+            if val is not None and str(val).strip():
+                chosen = " ".join(str(val).split())
+                break
+        if not chosen:
+            parts = []
+            for k, v in list(args.items())[:2]:
+                s = " ".join(str(v).split())
+                if len(s) > 36:
+                    s = s[:33] + "..."
+                parts.append(f"{k}={s}")
+            chosen = ", ".join(parts)
+    else:
+        chosen = " ".join(str(args).split())
+    chosen = chosen.replace("`", "'")
+    if len(chosen) > max_len:
+        return chosen[: max_len - 3] + "..."
+    return chosen
+
+
+def _strip_stream_cursor(text: str) -> str:
+    """Remove trailing block cursor characters injected by GatewayStreamConsumer."""
+    if not text:
+        return ""
+    stripped = text
+    for cursor in _TRAILING_CURSORS:
+        if stripped.endswith(cursor):
+            stripped = stripped[: -len(cursor)]
+            break
+    return stripped
+
+
+def _is_progress_overlay_block(block: str) -> bool:
+    lines = [ln.strip() for ln in block.splitlines() if ln.strip()]
+    if not lines:
+        return False
+    in_fence = False
+    saw_tool_header = False
+    for ln in lines:
+        if ln.startswith("```"):
+            if not in_fence:
+                if not saw_tool_header:
+                    return False
+                in_fence = True
+            else:
+                in_fence = False
+            continue
+        if in_fence:
+            continue
+        if _TOOL_PROGRESS_LINE_RE.match(ln):
+            saw_tool_header = True
+            continue
+        return False
+    return saw_tool_header and not in_fence
+
+
+def _strip_tool_progress_overlay(text: str) -> str:
+    """Suppress temporary Gateway tool-progress overlay lines already tracked in thinking_panel."""
+    if not text or not text.strip():
+        return text
+    if _is_progress_overlay_block(text):
+        return ""
+    sep = "\n\n---\n"
+    if sep in text:
+        head, tail = text.rsplit(sep, 1)
+        if _is_progress_overlay_block(tail):
+            return head
+    return text
+
+
+class CardStreamSession:
+    """Manages one logical streaming reply (spanning 1+ CardKit cards on rollover)."""
+
+    def __init__(
+        self,
+        *,
+        transport: Any,
+        chat_id: str,
+        reply_to: Optional[str] = None,
+        thread_id: Optional[str] = None,
+        show_thinking: bool = True,
+        show_tool_timeline: bool = True,
+        throttle_ms: int = DEFAULT_THROTTLE_MS,
+        thinking_throttle_ms: int = DEFAULT_THINKING_THROTTLE_MS,
+        qps_limit: float = 10.0,
+        max_card_bytes: int = MAX_CARD_BYTES,
+        fallback_send_fn: Optional[Callable[[str, str, Optional[str], Optional[str]], Awaitable[bool]]] = None,
+        loop: Optional[asyncio.AbstractEventLoop] = None,
+    ) -> None:
+        self.transport = transport
+        self.chat_id = chat_id
+        self.reply_to = reply_to
+        self.thread_id = thread_id
+        self.show_thinking = show_thinking
+        self.show_tool_timeline = show_tool_timeline
+        self.throttle_ms = max(0, int(throttle_ms))
+        self.thinking_throttle_ms = max(0, int(thinking_throttle_ms))
+        self.max_card_bytes = max_card_bytes
+        self._fallback_send_fn = fallback_send_fn
+        self.loop = loop
+
+        self.state: StreamState = StreamState.IDLE
+        self.card_id: Optional[str] = None
+        self.card_message_id: Optional[str] = None
+        self._card_lock = asyncio.Lock()
+        self._bucket = AsyncTokenBucket(rate=qps_limit, capacity=max(1.0, qps_limit))
+        self._sequence: int = 0
+
+        self.full_text: str = ""
+        self.segment_start_offset: int = 0
+        self._carry_prefix: str = ""
+        self._last_sent_body: str = ""
+
+        self.thinking_text: str = ""
+        self._tool_entries: list[dict[str, str]] = []
+        self._active_tools: dict[str, list[int]] = {}
+
+        self._status_deleted: bool = False
+        self._panel_inserted: bool = False
+        self._panel_has_thinking: bool = False
+        self._panel_has_tools: bool = False
+        self._last_sent_thinking: str = ""
+        self._last_sent_tools: str = ""
+        self._last_body_flush_at: float = 0.0
+        self._last_panel_flush_at: float = 0.0
+        self._pending_flush_task: Optional[asyncio.Task[Any]] = None
+        self._pending_panel_task: Optional[asyncio.Task[Any]] = None
+        self._interrupted: bool = False
+        self._part_index: int = 1
+
+    def _next_sequence(self) -> int:
+        self._sequence += 1
+        return self._sequence
+
+    def _current_raw_segment(self) -> str:
+        tail = self.full_text[self.segment_start_offset :]
+        if self._carry_prefix:
+            return f"{self._carry_prefix}{tail}"
+        return tail
+
+    def _render_tools_markdown(self) -> str:
+        lines: list[str] = []
+        for entry in self._tool_entries:
+            status = entry.get("status", "running")
+            icon = "✅" if status == "done" else ("❌" if status == "error" else "⏳")
+            tool = entry.get("tool", "tool")
+            preview = entry.get("preview", "")
+            if preview:
+                lines.append(f"- {icon} `{tool}` — `{preview}`")
+            else:
+                lines.append(f"- {icon} `{tool}`")
+        return "\n".join(lines)
+
+    def _build_card_budget_probe(self, markdown_segment: str) -> dict[str, Any]:
+        return build_streaming_card(
+            title=f"回复（续 {self._part_index}）" if self._part_index > 1 else None,
+            body_text=markdown_segment,
+            summary_text=markdown_segment[:60] if markdown_segment else "正在生成回复…",
+        )
+
+    async def handle_frame(self, text: str, *, finalize: bool = False) -> bool:
+        """Process one ``send_stream_frame`` invocation from GatewayStreamConsumer.
+
+        Uses lazy card creation on empty seeds so fast static turns never emit a
+        stray empty or ``✅`` card alongside the final answer.
+        """
+        if self.state == StreamState.CLOSED:
+            return True
+
+        clean_text = text or ""
+        if not finalize:
+            clean_text = _strip_stream_cursor(clean_text)
+            if self.show_tool_timeline:
+                clean_text = _strip_tool_progress_overlay(clean_text)
+
+        # Hold card creation lazily while still IDLE:
+        if self.state == StreamState.IDLE:
+            if not finalize:
+                if not clean_text.strip():
+                    return True
+                async with self._card_lock:
+                    if self.state == StreamState.IDLE:
+                        created = await self._create_initial_card()
+                        if not created:
+                            self.state = StreamState.FALLBACK_STATIC
+                            self.full_text = clean_text
+                            return True
+            else:
+                self._cancel_timers()
+                if clean_text.strip() in {"", "✅"}:
+                    # Neither thinking/tools nor real text ever arrived: emit nothing so
+                    # Gateway run_turn delivers the single authoritative answer cleanly.
+                    self.state = StreamState.CLOSED
+                    return True
+                self.full_text = clean_text
+                self.state = StreamState.FALLBACK_STATIC
+                return await self._flush_fallback_static()
+
+        if self.state == StreamState.FALLBACK_STATIC:
+            if clean_text:
+                self.full_text = clean_text
+            if finalize:
+                return await self._flush_fallback_static()
+            return True
+
+        if finalize:
+            self._cancel_timers()
+            if not self.full_text.strip() and clean_text.strip() == "✅" and self._tool_entries:
+                self.full_text = "已完成处理。"
+            elif clean_text:
+                self.full_text = clean_text
+            return await self._finalize_stream()
+
+        if clean_text:
+            self.full_text = clean_text
+
+        if not self.full_text.strip():
+            return True
+
+        now = time.monotonic()
+        elapsed_ms = (now - self._last_body_flush_at) * 1000.0
+        if self.throttle_ms <= 0 or elapsed_ms >= self.throttle_ms:
+            self._cancel_body_timer()
+            return await self._flush_body_once()
+
+        self._schedule_body_flush((self.throttle_ms - elapsed_ms) / 1000.0)
+        return True
+
+    async def append_thinking_delta(self, delta: str) -> None:
+        if not self.show_thinking or not delta or self.state in {StreamState.CLOSED, StreamState.FALLBACK_STATIC}:
+            return
+        self.thinking_text += delta
+        await self._maybe_flush_panel()
+
+    async def record_tool_start(self, tool_name: str, args: Any = None) -> None:
+        if not self.show_tool_timeline or self.state in {StreamState.CLOSED, StreamState.FALLBACK_STATIC}:
+            return
+        preview = _format_tool_preview(args)
+        idx = len(self._tool_entries)
+        self._tool_entries.append({"tool": tool_name, "preview": preview, "status": "running"})
+        self._active_tools.setdefault(tool_name, []).append(idx)
+        await self._maybe_flush_panel()
+
+    async def record_tool_end(self, tool_name: str, *, result: Any = None, error: Any = None) -> None:
+        if not self.show_tool_timeline or self.state in {StreamState.CLOSED, StreamState.FALLBACK_STATIC}:
+            return
+        new_status = "error" if error else "done"
+        queue = self._active_tools.get(tool_name)
+        if queue:
+            idx = queue.pop(0)
+            if 0 <= idx < len(self._tool_entries):
+                self._tool_entries[idx]["status"] = new_status
+        else:
+            self._tool_entries.append({"tool": tool_name, "preview": "", "status": new_status})
+        await self._maybe_flush_panel()
+
+    async def interrupt(self, reason: str = "已中断生成") -> None:
+        """Stop timers and finalize card cleanly on /stop or message preemption."""
+        self._interrupted = True
+        self._cancel_timers()
+        if self.state == StreamState.CLOSED:
+            return
+        if self.state in {StreamState.IDLE, StreamState.FALLBACK_STATIC} or self.card_id is None:
+            self.state = StreamState.CLOSED
+            return
+
+        async with self._card_lock:
+            if self.state == StreamState.CLOSED or not self.card_id:
+                return
+            self.state = StreamState.FINALIZING
+            seg = prepare_card_markdown(self._current_raw_segment())
+            final_body = f"{seg}\n\n> [{reason}]" if seg.strip() else f"> [{reason}]"
+            await self._put_content_with_recovery(EL_MD_BODY, final_body)
+            if not self._status_deleted:
+                await self._delete_element_safe(EL_STATUS_PLACEHOLDER)
+            await self._patch_settings_safe(streaming_mode=False, summary=reason)
+            self.state = StreamState.CLOSED
+
+    async def _create_initial_card(self, *, title: Optional[str] = None) -> bool:
+        self.state = StreamState.CREATING
+        self._sequence = 0
+        self._status_deleted = False
+        self._panel_inserted = False
+        self._panel_has_thinking = False
+        self._panel_has_tools = False
+        self._last_sent_body = ""
+        self._last_sent_thinking = ""
+        self._last_sent_tools = ""
+        card_dict = build_streaming_card(title=title)
+        card_json = json.dumps(card_dict, ensure_ascii=False)
+        try:
+            await self._bucket.acquire()
+            res = await self.transport.request_json(
+                "POST",
+                "/open-apis/cardkit/v1/cards",
+                body={"type": "card_json", "data": card_json},
+            )
+        except Exception as exc:
+            logger.warning("[feishu_card2] CardKit card.create error: %s", exc)
+            return False
+        if not res.ok or not res.data.get("card_id"):
+            logger.warning(
+                "[feishu_card2] CardKit card.create failed code=%s msg=%s",
+                res.code,
+                res.msg,
+            )
+            return False
+
+        self.card_id = str(res.data["card_id"])
+        send_content = json.dumps({"type": "card", "data": {"card_id": self.card_id}}, ensure_ascii=False)
+        try:
+            await self._bucket.acquire()
+            msg_res = await self._send_card_reference(send_content)
+        except Exception as exc:
+            logger.warning("[feishu_card2] CardKit message send error: %s", exc)
+            self.card_id = None
+            return False
+        if not msg_res.ok:
+            logger.warning(
+                "[feishu_card2] CardKit message send failed code=%s msg=%s",
+                msg_res.code,
+                msg_res.msg,
+            )
+            self.card_id = None
+            return False
+        self.card_message_id = str(msg_res.data.get("message_id") or "")
+        self.state = StreamState.STREAMING
+        return True
+
+    async def _send_card_reference(self, content: str) -> Any:
+        if self.reply_to and self.reply_to.startswith("om_"):
+            return await self.transport.reply_message(
+                self.reply_to,
+                "interactive",
+                content,
+                reply_in_thread=bool(self.thread_id),
+            )
+        receive_id_type = "open_id" if self.chat_id.startswith("ou_") else "chat_id"
+        return await self.transport.send_message(
+            self.chat_id,
+            "interactive",
+            content,
+            receive_id_type=receive_id_type,
+        )
+
+    async def _flush_body_once(self) -> bool:
+        async with self._card_lock:
+            if self.state in {StreamState.CLOSED, StreamState.FALLBACK_STATIC} or not self.card_id:
+                return self.state == StreamState.CLOSED
+            return await self._flush_body_locked(is_final=False)
+
+    async def _flush_body_locked(self, *, is_final: bool) -> bool:
+        raw_seg = self._current_raw_segment()
+        if not raw_seg.strip():
+            return True
+
+        if not self._status_deleted:
+            await self._delete_element_safe(EL_STATUS_PLACEHOLDER)
+
+        cut, head_prepared, carry_prefix = find_markdown_split_point(
+            raw_seg,
+            max_bytes=self.max_card_bytes,
+            card_factory=self._build_card_budget_probe,
+        )
+        if cut < len(raw_seg):
+            return await self._perform_rollover_locked(raw_seg, cut, head_prepared, carry_prefix, is_final=is_final)
+
+        if head_prepared == self._last_sent_body:
+            return True
+
+        res = await self._put_content_with_recovery(EL_MD_BODY, head_prepared)
+        if res == "rollover":
+            forced_cut = max(1, int(len(raw_seg) * 0.7))
+            cut2, head2, carry2 = find_markdown_split_point(
+                raw_seg[:forced_cut],
+                max_bytes=max(4096, self.max_card_bytes // 2),
+                card_factory=self._build_card_budget_probe,
+            )
+            return await self._perform_rollover_locked(raw_seg, cut2, head2, carry2, is_final=is_final)
+        if res == "fallback":
+            self.state = StreamState.FALLBACK_STATIC
+            return False
+
+        self._last_sent_body = head_prepared
+        self._last_body_flush_at = time.monotonic()
+        return True
+
+    async def _perform_rollover_locked(
+        self,
+        raw_seg: str,
+        cut: int,
+        head_prepared: str,
+        carry_prefix: str,
+        *,
+        is_final: bool,
+    ) -> bool:
+        """Close current card at ``cut``, advance ``segment_start_offset``, and open continuation card(s)."""
+        self.state = StreamState.ROLLOVER
+        await self._put_content_with_recovery(EL_MD_BODY, head_prepared or " ")
+        await self._patch_settings_safe(
+            streaming_mode=False,
+            summary=head_prepared[:60] if head_prepared else f"第 {self._part_index} 段回复",
+        )
+
+        consumed_from_full = max(1, cut - len(self._carry_prefix))
+        self.segment_start_offset = min(len(self.full_text), self.segment_start_offset + consumed_from_full)
+        self._carry_prefix = carry_prefix
+        self._part_index += 1
+
+        created = await self._create_initial_card(title=f"续答（{self._part_index}）")
+        if not created:
+            self.state = StreamState.FALLBACK_STATIC
+            if is_final:
+                return await self._flush_fallback_static()
+            return True
+
+        return await self._flush_body_locked(is_final=is_final)
+
+    async def _finalize_stream(self) -> bool:
+        """Finalize the active CardKit stream, shielded against Hermes's 5s stream timeout."""
+        task = asyncio.create_task(self._finalize_stream_inner())
+        try:
+            return await asyncio.shield(task)
+        except asyncio.CancelledError:
+            # Keep the background finalization alive even if Gateway's stream timeout cancels the waiter.
+            def _log_bg(done_task: asyncio.Task[bool]) -> None:
+                if done_task.cancelled():
+                    return
+                exc = done_task.exception()
+                if exc is not None:
+                    logger.warning("[feishu_card2] Shielded finalize failed: %s", exc)
+
+            task.add_done_callback(_log_bg)
+            raise
+
+    async def _finalize_stream_inner(self) -> bool:
+        async with self._card_lock:
+            if self.state == StreamState.CLOSED:
+                return True
+            if self.state == StreamState.FALLBACK_STATIC or not self.card_id:
+                return await self._flush_fallback_static()
+
+            self.state = StreamState.FINALIZING
+            # Push the final body FIRST so the user's answer lands immediately under tight timeouts.
+            ok = await self._flush_body_locked(is_final=True)
+            if not ok and self.state == StreamState.FALLBACK_STATIC:
+                return await self._flush_fallback_static()
+
+            if self.thinking_text.strip() or self._tool_entries:
+                await self._flush_panel_locked()
+
+            if not self._status_deleted:
+                await self._delete_element_safe(EL_STATUS_PLACEHOLDER)
+
+            seg = self._last_sent_body or prepare_card_markdown(self._current_raw_segment())
+            summary = " ".join(seg.split()).strip()[:60] or "已完成回复"
+            await self._patch_settings_safe(streaming_mode=False, summary=summary)
+            self.state = StreamState.CLOSED
+            return True
+
+    async def _flush_fallback_static(self) -> bool:
+        """Level 2 & 3 fallback: send remaining text as static Card 2.0 chunks or plain text."""
+        remaining_raw = self._current_raw_segment() or " "
+        chunks = split_markdown_for_cards(remaining_raw, max_bytes=self.max_card_bytes)
+        all_ok = True
+        for idx, chunk in enumerate(chunks):
+            title = f"续答（{self._part_index + idx}）" if (self._part_index > 1 or idx > 0) else None
+            card = build_static_card(chunk, title=title, summary=chunk[:60], prepare_markdown=False)
+            card_json = json.dumps(card, ensure_ascii=False)
+            if self._fallback_send_fn is not None:
+                sent_ok = await self._fallback_send_fn(self.chat_id, chunk, self.reply_to, card_json)
+            else:
+                res = await self._send_card_reference(card_json)
+                sent_ok = res.ok
+                if not sent_ok:
+                    text_res = await self.transport.send_message(
+                        self.chat_id,
+                        "text",
+                        json.dumps({"text": chunk}, ensure_ascii=False),
+                    )
+                    sent_ok = text_res.ok
+            if not sent_ok:
+                all_ok = False
+        self.state = StreamState.CLOSED
+        return all_ok
+
+    async def _maybe_flush_panel(self) -> None:
+        if self.state in {StreamState.CLOSED, StreamState.FALLBACK_STATIC}:
+            return
+        now = time.monotonic()
+        elapsed_ms = (now - self._last_panel_flush_at) * 1000.0
+        if not self._panel_inserted or self.thinking_throttle_ms <= 0 or elapsed_ms >= self.thinking_throttle_ms:
+            self._cancel_panel_timer()
+            async with self._card_lock:
+                await self._flush_panel_locked()
+        else:
+            self._schedule_panel_flush((self.thinking_throttle_ms - elapsed_ms) / 1000.0)
+
+    async def _flush_panel_locked(self) -> None:
+        if self.state in {StreamState.CLOSED, StreamState.FALLBACK_STATIC}:
+            return
+        thinking_md = self.thinking_text.strip()
+        tools_md = self._render_tools_markdown().strip()
+        has_thinking = bool(self.show_thinking and thinking_md)
+        has_tools = bool(self.show_tool_timeline and tools_md)
+        if not has_thinking and not has_tools:
+            return
+
+        if self.state == StreamState.IDLE or not self.card_id:
+            created = await self._create_initial_card()
+            if not created or not self.card_id:
+                self.state = StreamState.FALLBACK_STATIC
+                return
+
+        if not self._panel_inserted:
+            panel = build_thinking_panel_element(
+                thinking_text=thinking_md,
+                tools_text=tools_md,
+                expanded=False,
+                include_thinking=has_thinking,
+                include_tools=has_tools,
+            )
+            res = await self._post_elements_safe(
+                target_element_id=EL_MD_BODY,
+                elements=[panel],
+                insert_type="insert_before",
+            )
+            if res.ok:
+                self._panel_inserted = True
+                self._panel_has_thinking = has_thinking
+                self._panel_has_tools = has_tools
+                self._last_sent_thinking = thinking_md[-8000:] if has_thinking else ""
+                self._last_sent_tools = tools_md[-4000:] if has_tools else ""
+                self._last_panel_flush_at = time.monotonic()
+            return
+
+        if (has_thinking and not self._panel_has_thinking) or (has_tools and not self._panel_has_tools):
+            panel = build_thinking_panel_element(
+                thinking_text=thinking_md,
+                tools_text=tools_md,
+                expanded=False,
+                include_thinking=has_thinking,
+                include_tools=has_tools,
+            )
+            res = await self._put_element_safe(EL_THINKING_PANEL, panel)
+            if res.ok:
+                self._panel_has_thinking = has_thinking
+                self._panel_has_tools = has_tools
+                self._last_sent_thinking = thinking_md[-8000:] if has_thinking else ""
+                self._last_sent_tools = tools_md[-4000:] if has_tools else ""
+                self._last_panel_flush_at = time.monotonic()
+            return
+
+        if has_thinking and self._panel_has_thinking:
+            target_thinking = thinking_md[-8000:]
+            if target_thinking != self._last_sent_thinking:
+                r1 = await self._put_content_simple(EL_THINKING_MD, target_thinking)
+                if r1.ok:
+                    self._last_sent_thinking = target_thinking
+        if has_tools and self._panel_has_tools:
+            target_tools = tools_md[-4000:]
+            if target_tools != self._last_sent_tools:
+                r2 = await self._put_content_simple(EL_TOOLS_MD, target_tools)
+                if r2.ok:
+                    self._last_sent_tools = target_tools
+        self._last_panel_flush_at = time.monotonic()
+
+    async def _put_content_with_recovery(self, element_id: str, content: str) -> str:
+        """Returns 'ok', 'rollover', or 'fallback'."""
+        res = await self._put_content_simple(element_id, content)
+        if res.ok:
+            return "ok"
+
+        if res.code == ERR_SEQUENCE_CONFLICT:
+            self._sequence += 10
+            retry = await self._put_content_simple(element_id, content)
+            if retry.ok:
+                return "ok"
+
+        if res.code == ERR_STREAM_TIMEOUT_CLOSED:
+            reopened = await self._patch_settings_safe(streaming_mode=True, summary=content[:60] or "继续生成…")
+            if reopened:
+                retry = await self._put_content_simple(element_id, content)
+                if retry.ok:
+                    return "ok"
+            return "rollover"
+
+        if res.code == ERR_BODY_TOO_LARGE:
+            return "rollover"
+
+        if res.code in {ERR_CARD_PERMISSION_OR_LIMIT, ERR_CARD_SCHEMA_OR_CONTENT} or not res.ok:
+            logger.warning(
+                "[feishu_card2] CardKit content update unrecoverable (code=%s msg=%s), falling back to static",
+                res.code,
+                res.msg,
+            )
+            return "fallback"
+
+        return "ok"
+
+    async def _put_content_simple(self, element_id: str, content: str) -> Any:
+        assert self.card_id is not None
+        await self._bucket.acquire()
+        seq = self._next_sequence()
+        return await self.transport.request_json(
+            "PUT",
+            "/open-apis/cardkit/v1/cards/:card_id/elements/:element_id/content",
+            paths={"card_id": self.card_id, "element_id": element_id},
+            body={"content": content, "sequence": seq, "uuid": str(uuid.uuid4())},
+        )
+
+    async def _put_element_safe(self, element_id: str, element: dict[str, Any]) -> Any:
+        assert self.card_id is not None
+        await self._bucket.acquire()
+        seq = self._next_sequence()
+        return await self.transport.request_json(
+            "PUT",
+            "/open-apis/cardkit/v1/cards/:card_id/elements/:element_id",
+            paths={"card_id": self.card_id, "element_id": element_id},
+            body={
+                "element": json.dumps(element, ensure_ascii=False),
+                "sequence": seq,
+                "uuid": str(uuid.uuid4()),
+            },
+        )
+
+    async def _post_elements_safe(
+        self,
+        *,
+        target_element_id: str,
+        elements: list[dict[str, Any]],
+        insert_type: str = "insert_before",
+    ) -> Any:
+        assert self.card_id is not None
+        await self._bucket.acquire()
+        seq = self._next_sequence()
+        return await self.transport.request_json(
+            "POST",
+            "/open-apis/cardkit/v1/cards/:card_id/elements",
+            paths={"card_id": self.card_id},
+            body={
+                "type": insert_type,
+                "target_element_id": target_element_id,
+                "elements": json.dumps(elements, ensure_ascii=False),
+                "sequence": seq,
+                "uuid": str(uuid.uuid4()),
+            },
+        )
+
+    async def _delete_element_safe(self, element_id: str) -> bool:
+        if not self.card_id:
+            return False
+        await self._bucket.acquire()
+        seq = self._next_sequence()
+        # sequence MUST live in JSON body (putting in URL query fails with ErrCode 9499).
+        res = await self.transport.request_json(
+            "DELETE",
+            "/open-apis/cardkit/v1/cards/:card_id/elements/:element_id",
+            paths={"card_id": self.card_id, "element_id": element_id},
+            body={"sequence": seq},
+        )
+        if res.ok and element_id == EL_STATUS_PLACEHOLDER:
+            self._status_deleted = True
+        return res.ok
+
+    async def _patch_settings_safe(self, *, streaming_mode: bool, summary: str) -> bool:
+        if not self.card_id:
+            return False
+        await self._bucket.acquire()
+        seq = self._next_sequence()
+        settings_str = build_settings_payload(streaming_mode=streaming_mode, summary=summary)
+        res = await self.transport.request_json(
+            "PATCH",
+            "/open-apis/cardkit/v1/cards/:card_id/settings",
+            paths={"card_id": self.card_id},
+            body={"settings": settings_str, "sequence": seq, "uuid": str(uuid.uuid4())},
+        )
+        if not res.ok:
+            logger.warning(
+                "[feishu_card2] CardKit settings patch failed code=%s msg=%s",
+                res.code,
+                res.msg,
+            )
+        return res.ok
+
+    def _schedule_body_flush(self, delay_s: float) -> None:
+        if self._pending_flush_task is not None and not self._pending_flush_task.done():
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+
+        async def _delayed() -> None:
+            await asyncio.sleep(max(0.01, delay_s))
+            await self._flush_body_once()
+
+        self._pending_flush_task = loop.create_task(_delayed())
+
+    def _schedule_panel_flush(self, delay_s: float) -> None:
+        if self._pending_panel_task is not None and not self._pending_panel_task.done():
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+
+        async def _delayed() -> None:
+            await asyncio.sleep(max(0.01, delay_s))
+            async with self._card_lock:
+                await self._flush_panel_locked()
+
+        self._pending_panel_task = loop.create_task(_delayed())
+
+    def _cancel_body_timer(self) -> None:
+        if self._pending_flush_task is not None and not self._pending_flush_task.done():
+            self._pending_flush_task.cancel()
+        self._pending_flush_task = None
+
+    def _cancel_panel_timer(self) -> None:
+        if self._pending_panel_task is not None and not self._pending_panel_task.done():
+            self._pending_panel_task.cancel()
+        self._pending_panel_task = None
+
+    def _cancel_timers(self) -> None:
+        self._cancel_body_timer()
+        self._cancel_panel_timer()
+
+
+class CardStreamManager:
+    """Manages active CardStreamSession instances across chats/threads for an adapter."""
+
+    def __init__(self, adapter: Any, registry: Any) -> None:
+        self._adapter = adapter
+        self._registry = registry
+        self._sessions: dict[tuple[str, str], CardStreamSession] = {}
+
+    def _key(self, chat_id: str, thread_id: Optional[str]) -> tuple[str, str]:
+        return (chat_id, thread_id or "")
+
+    async def handle_stream_frame(
+        self,
+        text: str,
+        *,
+        finalize: bool = False,
+        chat_id: Optional[str] = None,
+        reply_to: Optional[str] = None,
+    ) -> bool:
+        if not chat_id or self._adapter.transport is None:
+            return False
+
+        thread_id = self._adapter.lookup_thread_for_reply(reply_to)
+        key = self._key(chat_id, thread_id)
+        session = self._sessions.get(key)
+
+        if session is None or session.state == StreamState.CLOSED:
+            settings = self._adapter.behavior_settings
+            try:
+                loop = asyncio.get_running_loop()
+            except RuntimeError:
+                loop = None
+
+            async def _fallback_send(cid: str, chunk: str, rep: Optional[str], card_json: Optional[str]) -> bool:
+                res = await self._adapter.send(
+                    cid,
+                    chunk,
+                    reply_to=rep,
+                    metadata={"card_json": card_json, "thread_id": thread_id, "_already_split": True},
+                )
+                return bool(res.success)
+
+            session = CardStreamSession(
+                transport=self._adapter.transport,
+                chat_id=chat_id,
+                reply_to=reply_to,
+                thread_id=thread_id,
+                show_thinking=settings.show_thinking,
+                show_tool_timeline=settings.show_tool_timeline,
+                throttle_ms=settings.throttle_ms,
+                fallback_send_fn=_fallback_send,
+                loop=loop,
+            )
+            self._sessions[key] = session
+            self._registry.register_stream(
+                session,
+                chat_id=chat_id,
+                thread_id=thread_id,
+                reply_to=reply_to,
+            )
+
+        ok = await session.handle_frame(text, finalize=finalize)
+        if finalize or session.state == StreamState.CLOSED:
+            self._sessions.pop(key, None)
+            self._registry.unregister_stream(session)
+        return ok
+
+    async def interrupt_for_chat(self, chat_id: str, thread_id: Optional[str] = None, reason: str = "已中断生成") -> None:
+        key = self._key(chat_id, thread_id)
+        session = self._sessions.pop(key, None)
+        if session is None and thread_id:
+            for k in [k for k in self._sessions if k[0] == chat_id]:
+                session = self._sessions.pop(k, None)
+                if session is not None:
+                    break
+        if session is not None:
+            try:
+                await session.interrupt(reason=reason)
+            finally:
+                self._registry.unregister_stream(session)

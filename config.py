@@ -1,0 +1,218 @@
+"""Configuration resolution for the ``feishu-card2`` platform plugin.
+
+Keeps connection credentials and access-control env/YAML keys strictly separate
+from display/behavior toggles stored under ``plugins.entries.feishu-card2.settings``.
+"""
+
+from __future__ import annotations
+
+import importlib.util
+from dataclasses import dataclass, field
+from typing import Any, Callable, Optional
+
+from gateway.platforms._shared import (
+    apply_yaml_bridge,
+    decode_json_list_literal,
+    extra_or_secret,
+    seed_extra_from_env,
+)
+
+PLUGIN_ID = "feishu-card2"
+PLATFORM_NAME = "feishu_card2"
+
+ENV_APP_ID = "FEISHU_CARD2_APP_ID"
+ENV_APP_SECRET = "FEISHU_CARD2_APP_SECRET"
+ENV_DOMAIN = "FEISHU_CARD2_DOMAIN"
+ENV_HOME_CHANNEL = "FEISHU_CARD2_HOME_CHANNEL"
+ENV_ALLOWED_USERS = "FEISHU_CARD2_ALLOWED_USERS"
+ENV_ALLOW_ALL_USERS = "FEISHU_CARD2_ALLOW_ALL_USERS"
+ENV_GROUP_ALLOWED_CHATS = "FEISHU_CARD2_GROUP_ALLOWED_CHATS"
+
+DEFAULT_DOMAIN = "feishu"
+DEFAULT_THROTTLE_MS = 200
+DEFAULT_THINKING_THROTTLE_MS = 1000
+MAX_CARD_BYTES = 28 * 1024
+MAX_CARD_ELEMENTS = 180
+MAX_CARD_TABLES = 5
+
+YAML_BRIDGE_SPEC: tuple[tuple[str, str, str], ...] = (
+    ("app_id", ENV_APP_ID, "str"),
+    ("app_secret", ENV_APP_SECRET, "str"),
+    ("domain", ENV_DOMAIN, "lower"),
+    ("home_channel", ENV_HOME_CHANNEL, "str"),
+    ("allowed_users", ENV_ALLOWED_USERS, "csv"),
+    ("allow_all_users", ENV_ALLOW_ALL_USERS, "lower"),
+    ("group_allowed_chats", ENV_GROUP_ALLOWED_CHATS, "csv"),
+)
+
+_TRUTHY = frozenset({"1", "true", "yes", "on"})
+_FALSY = frozenset({"0", "false", "no", "off"})
+
+PLATFORM_HINT = (
+    "You are on Feishu Card 2.0 (飞书). Full Markdown, collapsible panels, and tables are supported. "
+    "Keep at most 5 Markdown tables per reply (extra tables will degrade to aligned code blocks), "
+    "avoid overly deep nesting, and you may use MEDIA:/absolute/path/to/file for images/files."
+)
+
+
+def parse_bool(value: Any, default: bool = False) -> bool:
+    """Coerce bool or truthy/falsy string tokens cleanly."""
+    if isinstance(value, bool):
+        return value
+    if value is None:
+        return default
+    token = str(value).strip().lower()
+    if token in _TRUTHY:
+        return True
+    if token in _FALSY:
+        return False
+    return default
+
+
+def parse_csv_list(value: Any) -> list[str]:
+    """Parse list, JSON array string, or comma-separated string into unique stripped items."""
+    if value is None:
+        return []
+    decoded = decode_json_list_literal(value)
+    if isinstance(decoded, (list, tuple, set)):
+        raw_items = [str(item).strip() for item in decoded]
+    else:
+        raw_items = [part.strip() for part in str(decoded).split(",")]
+    seen: set[str] = set()
+    result: list[str] = []
+    for item in raw_items:
+        if item and item not in seen:
+            seen.add(item)
+            result.append(item)
+    return result
+
+
+def parse_int(value: Any, default: int, *, min_value: int = 0, max_value: int = 60_000) -> int:
+    """Coerce an integer setting with bounds clamping."""
+    if isinstance(value, bool) or value is None:
+        return default
+    try:
+        parsed = int(value)
+    except (TypeError, ValueError, OverflowError):
+        return default
+    return max(min_value, min(parsed, max_value))
+
+
+def normalize_domain(value: Any) -> str:
+    """Normalize domain to 'feishu', 'lark', or an explicit HTTPS base URL."""
+    token = str(value or DEFAULT_DOMAIN).strip()
+    if not token:
+        return DEFAULT_DOMAIN
+    lowered = token.lower()
+    if lowered in {"feishu", "cn", "china"}:
+        return "feishu"
+    if lowered in {"lark", "intl", "international"}:
+        return "lark"
+    if lowered.startswith(("https://", "http://")):
+        return token.rstrip("/")
+    return DEFAULT_DOMAIN
+
+
+@dataclass(frozen=True)
+class FeishuCard2Credentials:
+    """Connection credentials and access-control inputs resolved per profile."""
+
+    app_id: str = ""
+    app_secret: str = ""
+    domain: str = DEFAULT_DOMAIN
+    home_channel: str = ""
+    allowed_users: list[str] = field(default_factory=list)
+    allow_all_users: bool = False
+    group_allowed_chats: list[str] = field(default_factory=list)
+
+    @property
+    def is_configured(self) -> bool:
+        return bool(self.app_id and self.app_secret)
+
+
+@dataclass(frozen=True)
+class FeishuCard2BehaviorSettings:
+    """Display and streaming toggles resolved strictly from plugin config_schema."""
+
+    streaming_enabled: bool = True
+    show_thinking: bool = True
+    show_tool_timeline: bool = True
+    throttle_ms: int = DEFAULT_THROTTLE_MS
+    require_mention_in_group: bool = True
+
+
+def _extract_extra(config: Any) -> dict[str, Any]:
+    if config is None:
+        return {}
+    if isinstance(config, dict):
+        extra = config.get("extra")
+        return extra if isinstance(extra, dict) else config
+    extra = getattr(config, "extra", None)
+    return extra if isinstance(extra, dict) else {}
+
+
+def resolve_credentials(config: Any = None) -> FeishuCard2Credentials:
+    """Resolve credentials and routing gates using ``scoped env > config.extra > default``."""
+    extra = _extract_extra(config)
+    app_id = str(extra_or_secret(extra, "app_id", ENV_APP_ID, "") or "").strip()
+    app_secret = str(extra_or_secret(extra, "app_secret", ENV_APP_SECRET, "") or "").strip()
+    domain = normalize_domain(extra_or_secret(extra, "domain", ENV_DOMAIN, DEFAULT_DOMAIN))
+    home_channel = str(extra_or_secret(extra, "home_channel", ENV_HOME_CHANNEL, "") or "").strip()
+    allowed_users = parse_csv_list(extra_or_secret(extra, "allowed_users", ENV_ALLOWED_USERS, []))
+    allow_all_users = parse_bool(extra_or_secret(extra, "allow_all_users", ENV_ALLOW_ALL_USERS, False), False)
+    group_allowed_chats = parse_csv_list(
+        extra_or_secret(extra, "group_allowed_chats", ENV_GROUP_ALLOWED_CHATS, [])
+    )
+    return FeishuCard2Credentials(
+        app_id=app_id,
+        app_secret=app_secret,
+        domain=domain,
+        home_channel=home_channel,
+        allowed_users=allowed_users,
+        allow_all_users=allow_all_users,
+        group_allowed_chats=group_allowed_chats,
+    )
+
+
+def resolve_behavior_settings(
+    get_config: Optional[Callable[[str, Any], Any]] = None,
+) -> FeishuCard2BehaviorSettings:
+    """Resolve behavior settings strictly from plugin settings (never from env/YAML extra)."""
+    reader = get_config if get_config is not None else (lambda _k, default=None: default)
+    return FeishuCard2BehaviorSettings(
+        streaming_enabled=parse_bool(reader("streaming_enabled", True), True),
+        show_thinking=parse_bool(reader("show_thinking", True), True),
+        show_tool_timeline=parse_bool(reader("show_tool_timeline", True), True),
+        throttle_ms=parse_int(reader("throttle_ms", DEFAULT_THROTTLE_MS), DEFAULT_THROTTLE_MS, min_value=50, max_value=2000),
+        require_mention_in_group=parse_bool(reader("require_mention_in_group", True), True),
+    )
+
+
+def check_requirements() -> bool:
+    """Read-only probe checking that lark-oapi is importable without network/disk side effects."""
+    return importlib.util.find_spec("lark_oapi") is not None
+
+
+def validate_config(config: Any) -> bool:
+    """PlatformEntry.validate_config / is_connected predicate."""
+    return resolve_credentials(config).is_configured
+
+
+def apply_yaml_config(cfg: dict[str, Any]) -> Optional[dict[str, Any]]:
+    """Bridge ``gateway.platforms.feishu_card2`` YAML block into profile env and extra."""
+    if not isinstance(cfg, dict):
+        return None
+    return apply_yaml_bridge(cfg, YAML_BRIDGE_SPEC)
+
+
+def env_enablement() -> dict[str, Any]:
+    """Seed PlatformConfig.extra from ``FEISHU_CARD2_*`` environment variables."""
+    spec = (
+        (ENV_APP_ID, "app_id", None),
+        (ENV_APP_SECRET, "app_secret", None),
+        (ENV_DOMAIN, "domain", lambda v: normalize_domain(v)),
+        (ENV_ALLOWED_USERS, "allowed_users", parse_csv_list),
+        (ENV_ALLOW_ALL_USERS, "allow_all_users", lambda v: parse_bool(v, False)),
+        (ENV_GROUP_ALLOWED_CHATS, "group_allowed_chats", parse_csv_list),
+    )
+    return seed_extra_from_env(spec, home_env=ENV_HOME_CHANNEL)

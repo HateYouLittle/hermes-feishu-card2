@@ -1,6 +1,6 @@
 # 飞书 CardKit v1 与 Card JSON 2.0 协议及模板规范
 
-> **状态**：v1.1 协议核验修订版（已对齐飞书官方文档与实测错误码）
+> **状态**：v1.2 协议核验修订版（已对齐飞书官方文档与 Hermes 宿主契约）
 
 本规范是 `card_stream.py`、`card_builder.py`、`card_budget.py` 与 `card_actions.py` 的唯一协议参考，固化了经官方文档与实测验证的飞书 OpenAPI 报文结构、频控硬约束与错误处理策略。
 
@@ -70,7 +70,8 @@
   - **分段拆卡游标**：触发 28 KB 拆卡（`ROLLOVER`）后，新卡必须只传 `full_text[segment_start_offset:]`，避免新卡第一帧再次超限。
   - **代码块渲染约束**：官方明确要求，如果 `content` 包含代码块，**必须去除代码块前后的多余空格**，否则可能导致代码块渲染失败。
 - **动态插入元素**（按需插入 `thinking_panel` / `footer_note`）：`POST /open-apis/cardkit/v1/cards/:card_id/elements`
-- **整元素替换**（适用于思考/工具折叠区更新，流式开启期间可用）：`PUT /open-apis/cardkit/v1/cards/:card_id/elements/:element_id`
+  - 请求体需包含：`type`（`insert_before` / `insert_after` / `append`）、`target_element_id`、`elements`（组件数组序列化后的 **JSON 字符串**）、`sequence`、`uuid`。
+- **更新组件属性/局部替换**（如更新折叠面板标题/展开态）：`PATCH /open-apis/cardkit/v1/cards/:card_id/elements/:element_id`（`partial_element`）；**整组件替换**：`PUT /open-apis/cardkit/v1/cards/:card_id/elements/:element_id`（`element`）。注意：`thinking_md`、`tools_md` 等 `markdown`/`plain_text` 子组件的文本更新，优先直接使用 `PUT .../elements/:element_id/content`。
 - **删除占位/空元素**（首段正文到达后移除 `status_placeholder`）：`DELETE /open-apis/cardkit/v1/cards/:card_id/elements/:element_id`
   - **关键坑点**：`sequence` 必须放在 **Request Body** 中，不能放 URL Query String（否则报 `9499 Missing required parameter: Sequence`）。
 
@@ -79,12 +80,12 @@
 - **Request Body**：
   ```json
   {
-    "settings": "{\"config\":{\"streaming_mode\":false},\"summary\":{\"content\":\"<消息列表摘要，建议截取前 60 字>\"}}",
+    "settings": "{\"config\":{\"streaming_mode\":false,\"summary\":{\"content\":\"<消息列表摘要，建议截取前 60 字>\"}}}",
     "sequence": 99,
     "uuid": "b1e79e20-1dd1-458b-9525-dfeca4015205"
   }
   ```
-- **关键坑点**：`settings` 是 **JSON 字符串**，且关闭流式时**必须包含非空的 `summary.content`**，否则飞书必报 `99992402 field validation failed`。
+- **关键坑点**：`settings` 是 **JSON 字符串**，且 `summary.content` **必须嵌套在 `config` 内**（关闭流式时不能为空，否则飞书必报 `99992402 field validation failed`，或导致会话列表长期停留在“正在生成回复…”）。
 
 ---
 
@@ -215,13 +216,13 @@
 - 多选模式：使用 Card 2.0 `form` 容器（位于卡片顶层 `body.elements`，不可放进 `collapsible_panel`）+ 复选/多选组件 + 提交按钮，从 `action.form_value` 读取选中集合并汇总结算，回调响应同步替换为已作答终态卡。
 
 ### 4.4 模型 / 选项选择器卡（Model & Choice Picker Card，走静态 Card 2.0）
-- **独立静态卡片**，结合 `list_session_model_picker_providers` 渲染当前 Provider 与模型分页按钮（或 `select_static` 下拉选择）。
+- **独立静态卡片**，由 `GatewayRunner` 调用 `send_model_picker(chat_id, providers, current_model, current_provider, session_key, on_model_selected, ...)` 或 `send_choice_picker(...)` 触发，渲染当前 Provider 与模型分页按钮（或 `select_static` 下拉选择）。
 - `value` 携带 `{"hermes_route": "picker", "picker_id": "...", "provider": "...", "model": "...", "page": 1}`。
-- 切换分页或确认选择时，均在回调响应中直接同步返回更新后的 Card JSON 2.0。
+- 切换分页或确认选择时，均在回调响应中直接同步返回更新后的 Card JSON 2.0；实际切换调用宿主传入的异步 `on_model_selected` / `on_choice_selected` 回调完成。
 
 ### 4.5 Slash 命令确认卡（Slash Confirm Card，走静态 Card 2.0）
-- 适用于 `/new`、`/reset`、`/undo` 等破坏性或状态切换命令（通过运行时特性探测接入，缺失时自动回退 Hermes 原生文本确认）。
-- 按钮携带 `{"hermes_route": "slash_confirm", "confirm_id": "...", "decision": "confirm|cancel"}`，经 `slash_confirm_refusal` 校验后结算并同步返回终态卡。
+- 主要用于 `/reload-mcp` 等需二次确认的高影响操作（`once` / `always` / `cancel`），涉及非公开白名单的 `tools.slash_confirm`。
+- v0.1 保留向后兼容与特性探测设计，未获取宿主公开确认回调时自动沿用 Hermes 原生文本确认路径，绝不触发私有导入告警。
 
 ### 4.6 Cron 与独立投递卡（Cron / Standalone Delivery Card，走静态 Card 2.0）
 - 顶部 `header` 标注任务名称与执行时间（`blue` / `green` / `red` 按成功或失败区分）。
