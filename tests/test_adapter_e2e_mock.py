@@ -72,6 +72,10 @@ class MockE2ETransport:
         self.calls.append({"method": "IM_PATCH", "message_id": message_id, "content": content})
         return FeishuApiResult(ok=True, code=0, data={})
 
+    async def delete_message(self, message_id: str) -> FeishuApiResult:
+        self.calls.append({"method": "IM_DELETE", "message_id": message_id})
+        return FeishuApiResult(ok=True, code=0, data={})
+
 
 class TestAdapterE2EMock(unittest.IsolatedAsyncioTestCase):
     async def test_full_e2e_stream_hooks_approval_and_finalize(self) -> None:
@@ -231,6 +235,159 @@ class TestAdapterE2EMock(unittest.IsolatedAsyncioTestCase):
             interactive_setup()
             mock_save.assert_called_once()
             mock_home.assert_called_once()
+
+    async def test_interim_working_heartbeat_folds_into_stream_card_and_clears_on_finalize(self) -> None:
+        from hermes_feishu_card2.card_stream import VIRTUAL_STATUS_MSG_PREFIX
+
+        tr = MockE2ETransport()
+        cfg = PlatformConfig(enabled=True, extra={"app_id": "cli_e2e", "app_secret": "sec_e2e"})
+        adapter = FeishuCard2Adapter(cfg, get_plugin_config=lambda _k, d=None: d, transport=tr)
+        adapter._acquire_platform_lock = MagicMock(return_value=True)
+        adapter._release_platform_lock = MagicMock()
+        adapter._bot_open_id = "ou_bot_e2e"
+        adapter.handle_message = AsyncMock()
+        await adapter.connect()
+        try:
+            # 1. Start stream session with tool call + first heartbeat
+            await adapter.send_stream_frame("", finalize=False, chat_id="oc_e2e", reply_to="om_in_hb1")
+            await adapter._stream_manager.update_status_notice("oc_e2e", "placeholder")  # sanity: session idle
+            session = adapter._stream_manager._find_active_session("oc_e2e")
+            assert session is not None
+            await session.clear_status_notice()
+
+            # Reset calls after idle sanity check and test real send() -> edit_message() -> finalize
+            tr.calls.clear()
+            await session.record_tool_start("terminal", {"command": "pytest -q"})
+
+            im_sends_before = [c for c in tr.calls if c["method"] in {"IM_SEND", "IM_REPLY"}]
+            hb1 = await adapter.send(
+                "oc_e2e",
+                "⏳ Working — 3 min — iteration 22/500, terminal",
+                metadata={"_interim_send": True, "non_conversational": True},
+            )
+            self.assertTrue(hb1.success)
+            self.assertTrue((hb1.message_id or "").startswith(VIRTUAL_STATUS_MSG_PREFIX))
+            # No extra standalone IM_SEND/IM_REPLY beyond the streaming card itself
+            im_sends_after = [c for c in tr.calls if c["method"] in {"IM_SEND", "IM_REPLY"}]
+            self.assertEqual(len(im_sends_after), len(im_sends_before))
+            tools_updates = [
+                c["body"]["content"]
+                for c in tr.calls
+                if c["method"] == "PUT"
+                and c["uri"].endswith("/elements/:element_id/content")
+                and c["paths"]["element_id"] == "tools_md"
+            ]
+            self.assertTrue(any("3 min — iteration 22/500, terminal" in txt for txt in tools_updates))
+
+            # 2. Subsequent edit_message updates the same card in place
+            hb2 = await adapter.edit_message(
+                "oc_e2e",
+                hb1.message_id or "",
+                "⏳ Working — 6 min — iteration 39/500, terminal",
+            )
+            self.assertTrue(hb2.success)
+            self.assertEqual(hb2.message_id, hb1.message_id)
+            tools_updates_2 = [
+                c["body"]["content"]
+                for c in tr.calls
+                if c["method"] == "PUT"
+                and c["uri"].endswith("/elements/:element_id/content")
+                and c["paths"]["element_id"] == "tools_md"
+            ]
+            self.assertIn("- ⏳ `terminal` — `pytest -q`\n⏳ Working — 6 min — iteration 39/500, terminal", tools_updates_2[-1])
+
+            # 3. Finalize clears the stale ⏳ Working line while keeping tool entry
+            await session.record_tool_end("terminal", result="ok")
+            await adapter.send_stream_frame("All checks passed.", finalize=True, chat_id="oc_e2e", reply_to="om_in_hb1")
+            tools_updates_final = [
+                c["body"]["content"]
+                for c in tr.calls
+                if c["method"] == "PUT"
+                and c["uri"].endswith("/elements/:element_id/content")
+                and c["paths"]["element_id"] == "tools_md"
+            ]
+            self.assertEqual(tools_updates_final[-1], "- ✅ `terminal` — `pytest -q`")
+
+            # 4. delete_message on virtual id succeeds without IM_DELETE
+            deleted = await adapter.delete_message("oc_e2e", hb1.message_id or "")
+            self.assertTrue(deleted)
+            self.assertFalse(any(c["method"] == "IM_DELETE" for c in tr.calls))
+
+            # 5. Heartbeat-only session (no thinking / no tools) deletes thinking_panel on finalize
+            tr.calls.clear()
+            await adapter.send_stream_frame("", finalize=False, chat_id="oc_e2e", reply_to="om_in_hb2")
+            hb_only = await adapter.send(
+                "oc_e2e",
+                "⏳ Working — 3 min — iteration 5/500, receiving stream response",
+                metadata={"_interim_send": True},
+            )
+            self.assertTrue(hb_only.success)
+            self.assertTrue((hb_only.message_id or "").startswith(VIRTUAL_STATUS_MSG_PREFIX))
+            await adapter.send_stream_frame("Done.", finalize=True, chat_id="oc_e2e", reply_to="om_in_hb2")
+            deleted_panels = [
+                c["paths"]["element_id"]
+                for c in tr.calls
+                if c["method"] == "DELETE" and c["uri"].endswith("/elements/:element_id")
+            ]
+            self.assertIn("thinking_panel", deleted_panels)
+        finally:
+            await adapter.disconnect()
+
+    async def test_edit_and_delete_message_for_standalone_cards_and_non_heartbeat_pass_through(self) -> None:
+        from hermes_feishu_card2.card_stream import VIRTUAL_STATUS_MSG_PREFIX
+
+        tr = MockE2ETransport()
+        cfg = PlatformConfig(enabled=True, extra={"app_id": "cli_e2e", "app_secret": "sec_e2e"})
+        adapter = FeishuCard2Adapter(cfg, get_plugin_config=lambda _k, d=None: d, transport=tr)
+        adapter._acquire_platform_lock = MagicMock(return_value=True)
+        adapter._release_platform_lock = MagicMock()
+        adapter._bot_open_id = "ou_bot_e2e"
+        adapter.handle_message = AsyncMock()
+        await adapter.connect()
+        try:
+            # 1. No active stream -> standalone card sent, edited via IM_PATCH, deleted via IM_DELETE
+            sent = await adapter.send(
+                "oc_e2e",
+                "⏳ Working — 3 min — iteration 10/500, terminal",
+                metadata={"_interim_send": True},
+            )
+            self.assertTrue(sent.success)
+            self.assertEqual(sent.message_id, "om_send_1")
+
+            edited = await adapter.edit_message(
+                "oc_e2e",
+                "om_send_1",
+                "⏳ Working — 6 min — iteration 20/500, terminal",
+            )
+            self.assertTrue(edited.success)
+            self.assertEqual(edited.message_id, "om_send_1")
+            self.assertTrue(any(c["method"] == "IM_PATCH" and c["message_id"] == "om_send_1" for c in tr.calls))
+
+            deleted = await adapter.delete_message("oc_e2e", "om_send_1")
+            self.assertTrue(deleted)
+            self.assertTrue(any(c["method"] == "IM_DELETE" and c["message_id"] == "om_send_1" for c in tr.calls))
+
+            # 2. Active stream exists, but non-heartbeat notices must NOT be swallowed
+            await adapter.send_stream_frame("", finalize=False, chat_id="oc_e2e", reply_to="om_in_bg")
+            bg_fail = await adapter.send(
+                "oc_e2e",
+                "❌ Background task failed — `cd /tmp && ./run.sh` (10s, exit 1).",
+                metadata={"_interim_send": True},
+            )
+            self.assertTrue(bg_fail.success)
+            self.assertFalse((bg_fail.message_id or "").startswith(VIRTUAL_STATUS_MSG_PREFIX))
+
+            advisory = await adapter.send(
+                "oc_e2e",
+                "⏳ Your message is saved and will be answered when the work running in this conversation finishes.",
+                metadata={"_interim_send": True},
+            )
+            self.assertTrue(advisory.success)
+            self.assertFalse((advisory.message_id or "").startswith(VIRTUAL_STATUS_MSG_PREFIX))
+
+            await adapter.send_stream_frame("Finished.", finalize=True, chat_id="oc_e2e", reply_to="om_in_bg")
+        finally:
+            await adapter.disconnect()
 
 
 if __name__ == "__main__":

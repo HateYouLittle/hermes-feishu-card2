@@ -41,6 +41,7 @@ ERR_CARD_PERMISSION_OR_LIMIT = 200810
 ERR_BODY_TOO_LARGE = 200860
 ERR_CARD_SCHEMA_OR_CONTENT = 300309
 ERR_SEQUENCE_CONFLICT = 300317
+VIRTUAL_STATUS_MSG_PREFIX = "__feishu_card2_stream_status__:"
 
 _PRIMARY_ARG_KEYS = (
     "command",
@@ -215,6 +216,7 @@ class CardStreamSession:
         self.thinking_text: str = ""
         self._tool_entries: list[dict[str, str]] = []
         self._active_tools: dict[str, list[int]] = {}
+        self._status_notice: str = ""
 
         self._status_deleted: bool = False
         self._panel_inserted: bool = False
@@ -241,16 +243,44 @@ class CardStreamSession:
 
     def _render_tools_markdown(self) -> str:
         lines: list[str] = []
-        for entry in self._tool_entries:
-            status = entry.get("status", "running")
-            icon = "✅" if status == "done" else ("❌" if status == "error" else "⏳")
-            tool = entry.get("tool", "tool")
-            preview = entry.get("preview", "")
-            if preview:
-                lines.append(f"- {icon} `{tool}` — `{preview}`")
-            else:
-                lines.append(f"- {icon} `{tool}`")
+        if self.show_tool_timeline:
+            for entry in self._tool_entries:
+                status = entry.get("status", "running")
+                icon = "✅" if status == "done" else ("❌" if status == "error" else "⏳")
+                tool = entry.get("tool", "tool")
+                preview = entry.get("preview", "")
+                if preview:
+                    lines.append(f"- {icon} `{tool}` — `{preview}`")
+                else:
+                    lines.append(f"- {icon} `{tool}`")
+        if self._status_notice:
+            lines.append(self._status_notice)
         return "\n".join(lines)
+
+    def can_accept_status_notice(self) -> bool:
+        return self.state in {StreamState.IDLE, StreamState.STREAMING} and (
+            self.show_tool_timeline or self.show_thinking
+        )
+
+    async def set_status_notice(self, text: str) -> bool:
+        if not self.can_accept_status_notice():
+            return False
+        self._status_notice = (text or "").strip()
+        self._cancel_panel_timer()
+        async with self._card_lock:
+            if self.state in {StreamState.CLOSED, StreamState.FALLBACK_STATIC}:
+                return False
+            await self._flush_panel_locked()
+        return self.state == StreamState.STREAMING and bool(self.card_id)
+
+    async def clear_status_notice(self) -> None:
+        if not self._status_notice:
+            return
+        self._status_notice = ""
+        if self.state == StreamState.STREAMING and self.card_id:
+            self._cancel_panel_timer()
+            async with self._card_lock:
+                await self._flush_panel_locked()
 
     def _build_card_budget_probe(self, markdown_segment: str) -> dict[str, Any]:
         return build_streaming_card(
@@ -547,7 +577,9 @@ class CardStreamSession:
             if not ok and self.state == StreamState.FALLBACK_STATIC:
                 return await self._flush_fallback_static()
 
-            if self.thinking_text.strip() or self._tool_entries:
+            had_status = bool(self._status_notice)
+            self._status_notice = ""
+            if self.thinking_text.strip() or self._tool_entries or had_status:
                 await self._flush_panel_locked()
 
             if not self._status_deleted:
@@ -603,8 +635,16 @@ class CardStreamSession:
         thinking_md = self.thinking_text.strip()
         tools_md = self._render_tools_markdown().strip()
         has_thinking = bool(self.show_thinking and thinking_md)
-        has_tools = bool(self.show_tool_timeline and tools_md)
+        has_tools = bool(tools_md)
         if not has_thinking and not has_tools:
+            if self._panel_inserted and self.card_id:
+                res = await self._delete_element_safe(EL_THINKING_PANEL)
+                if res:
+                    self._panel_inserted = False
+                    self._panel_has_thinking = False
+                    self._panel_has_tools = False
+                    self._last_sent_thinking = ""
+                    self._last_sent_tools = ""
             return
 
         if self.state == StreamState.IDLE or not self.card_id:
@@ -635,7 +675,7 @@ class CardStreamSession:
                 self._last_panel_flush_at = time.monotonic()
             return
 
-        if (has_thinking and not self._panel_has_thinking) or (has_tools and not self._panel_has_tools):
+        if has_thinking != self._panel_has_thinking or has_tools != self._panel_has_tools:
             panel = build_thinking_panel_element(
                 thinking_text=thinking_md,
                 tools_text=tools_md,
@@ -908,3 +948,51 @@ class CardStreamManager:
                 await session.interrupt(reason=reason)
             finally:
                 self._registry.unregister_stream(session)
+
+    def _find_active_session(
+        self,
+        chat_id: str,
+        thread_id: Optional[str] = None,
+    ) -> Optional[CardStreamSession]:
+        key = self._key(chat_id, thread_id)
+        session = self._sessions.get(key)
+        if session is not None and session.can_accept_status_notice():
+            return session
+        for (cid, _tid), candidate in self._sessions.items():
+            if cid == chat_id and candidate.can_accept_status_notice():
+                return candidate
+        return None
+
+    async def update_status_notice(
+        self,
+        chat_id: str,
+        text: str,
+        *,
+        thread_id: Optional[str] = None,
+    ) -> Optional[str]:
+        session = self._find_active_session(chat_id, thread_id)
+        if session is None:
+            return None
+        if await session.set_status_notice(text):
+            return f"{VIRTUAL_STATUS_MSG_PREFIX}{session.chat_id}|{session.thread_id or ''}"
+        return None
+
+    async def update_status_notice_by_virtual_id(self, virtual_id: str, text: str) -> bool:
+        if not virtual_id.startswith(VIRTUAL_STATUS_MSG_PREFIX):
+            return False
+        body = virtual_id[len(VIRTUAL_STATUS_MSG_PREFIX) :]
+        chat_id, _, thread_id = body.partition("|")
+        session = self._find_active_session(chat_id, thread_id or None)
+        if session is None:
+            return False
+        return await session.set_status_notice(text)
+
+    async def clear_status_notice_by_virtual_id(self, virtual_id: str) -> bool:
+        if not virtual_id.startswith(VIRTUAL_STATUS_MSG_PREFIX):
+            return False
+        body = virtual_id[len(VIRTUAL_STATUS_MSG_PREFIX) :]
+        chat_id, _, thread_id = body.partition("|")
+        session = self._sessions.get((chat_id, thread_id))
+        if session is not None:
+            await session.clear_status_notice()
+        return True

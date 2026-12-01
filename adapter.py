@@ -26,7 +26,7 @@ from .card_builder import (
     build_model_picker_card,
     build_static_card,
 )
-from .card_stream import CardStreamManager
+from .card_stream import CardStreamManager, VIRTUAL_STATUS_MSG_PREFIX
 from .config import (
     FeishuCard2BehaviorSettings,
     FeishuCard2Credentials,
@@ -64,6 +64,31 @@ def _resolve_platform_enum() -> Platform:
 
 def _is_valid_message_id(message_id: Optional[str]) -> bool:
     return bool(message_id and _VALID_REPLY_MSG_RE.match(message_id.strip()))
+
+
+def _is_working_heartbeat_text(content: str) -> bool:
+    """Detect Hermes Gateway periodic ``⏳ Working`` liveness heartbeats (excluding system advisories)."""
+    stripped = (content or "").strip()
+    if not stripped or "\n" in stripped or len(stripped) > 200:
+        return False
+    if not stripped.startswith("⏳"):
+        return False
+    lowered = stripped.lower()
+    if any(
+        phrase in lowered
+        for phrase in (
+            "saved and will be answered",
+            "too many messages",
+            "hermes is restarting",
+            "another hermes process",
+            "compression",
+            "temporarily unavailable",
+            "automatic recovery",
+            "retrying in",
+        )
+    ):
+        return False
+    return any(marker in lowered for marker in ("—", "——", "iteration", " min", "分钟", "分鐘"))
 
 
 def build_static_card_envelope(markdown_text: str, *, title: Optional[str] = None, template: str = "blue") -> str:
@@ -337,6 +362,18 @@ class FeishuCard2Adapter(BasePlatformAdapter):
         meta = metadata or {}
         thread_id = self.lookup_thread_for_reply(reply_to, meta.get("thread_id"))
         explicit_card = meta.get("card_json")
+        if (
+            meta.get("_interim_send")
+            and not isinstance(explicit_card, str)
+            and _is_working_heartbeat_text(content or "")
+        ):
+            virtual_id = await self._stream_manager.update_status_notice(
+                chat_id,
+                (content or "").strip(),
+                thread_id=thread_id,
+            )
+            if virtual_id:
+                return SendResult(success=True, message_id=virtual_id)
         if isinstance(explicit_card, str):
             return await self._send_one_card_or_text(
                 chat_id=chat_id,
@@ -372,6 +409,53 @@ class FeishuCard2Adapter(BasePlatformAdapter):
             last_raw = res.raw_response
 
         return SendResult(success=True, message_id=last_msg_id, raw_response=last_raw)
+
+    async def edit_message(
+        self,
+        chat_id: str,
+        message_id: str,
+        content: str,
+        *,
+        finalize: bool = False,
+    ) -> SendResult:
+        """Edit an existing Feishu interactive card or active stream heartbeat notice."""
+        if not message_id:
+            return SendResult(success=False, error="message_id is required")
+        if message_id.startswith(VIRTUAL_STATUS_MSG_PREFIX):
+            ok = await self._stream_manager.update_status_notice_by_virtual_id(
+                message_id,
+                (content or "").strip(),
+            )
+            if ok:
+                return SendResult(success=True, message_id=message_id)
+            return SendResult(success=False, error="Active stream session unavailable")
+        if self.transport is None:
+            return SendResult(success=False, error="Feishu transport is not connected")
+
+        card = build_static_card(
+            content or "",
+            summary=(content or "")[:60],
+        )
+        card_json = json.dumps(card, ensure_ascii=False)
+        res = await self.transport.patch_message(message_id, card_json)
+        if not res.ok:
+            return SendResult(success=False, error=f"Feishu error {res.code}: {res.msg}")
+        return SendResult(success=True, message_id=message_id, raw_response=res.data)
+
+    async def delete_message(self, chat_id: str, message_id: str) -> bool:
+        """Delete a sent Feishu message or clear a virtual stream heartbeat notice."""
+        if not message_id:
+            return False
+        if message_id.startswith(VIRTUAL_STATUS_MSG_PREFIX):
+            return await self._stream_manager.clear_status_notice_by_virtual_id(message_id)
+        if self.transport is None:
+            return False
+        try:
+            res = await self.transport.delete_message(message_id)
+            return bool(res.ok)
+        except Exception as exc:
+            logger.debug("[feishu_card2] delete_message(%s) failed: %s", message_id, exc)
+            return False
 
     async def _send_one_card_or_text(
         self,

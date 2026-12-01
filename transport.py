@@ -394,6 +394,14 @@ class FeishuTransport:
             body={"content": content},
         )
 
+    async def delete_message(self, message_id: str) -> FeishuApiResult:
+        """Recall/delete an existing message via DELETE /open-apis/im/v1/messages/:message_id."""
+        return await self.request_json(
+            "DELETE",
+            "/open-apis/im/v1/messages/:message_id",
+            paths={"message_id": message_id},
+        )
+
     async def get_chat_info(self, chat_id: str) -> FeishuApiResult:
         """Fetch chat metadata via GET /open-apis/im/v1/chats/:chat_id."""
         return await self.request_json(
