@@ -1,5 +1,45 @@
 # hermes-feishu-card2
 
+Independent third-party **Feishu / Lark Card JSON 2.0 & CardKit v1 streaming gateway platform plugin** for [Hermes Agent](https://github.com/NousResearch/hermes-agent) (Manifest v2, plugin ID `feishu-card2`, registered platform `feishu_card2`).
+
+This plugin uses only the public Hermes plugin APIs (`register_platform`, public `register_hook` events, `gateway.platforms._shared`, and `gateway.session_context`) with zero runtime overrides or patches to Hermes core.
+
+## Why `feishu-card2` vs. the bundled `feishu-platform`
+
+- **CardKit v1 native typewriter streaming**: Uses `POST /open-apis/cardkit/v1/cards`, `PUT .../content`, and `PATCH .../settings` over a persistent keep-alive `httpx.AsyncClient` to stream Markdown segments smoothly and write a non-empty `config.summary.content` on close.
+- **On-demand collapsible thinking & tool timeline**: Creates the collapsible thinking/tool panel dynamically only when reasoning deltas (`on_stream_delta`) or tool calls (`pre_tool_call` / `post_tool_call`) actually occur, isolated per turn via `gateway.session_context.get_session_env` and `surface`.
+- **Card JSON 2.0 budget guard & Markdown-aware rollover**:
+  - Enforces `config.width_mode: "fill"` (prevents `230099` caused by legacy `wide_screen_mode`).
+  - Converts table #6+ to aligned code blocks to respect Feishu's 5-table card limit (`11310`).
+  - Splits cards cleanly at Markdown boundaries (closing/reopening code fences) before exceeding 28 KB or 180 elements, with fallback to static Card 2.0 or plain text.
+- **Rich interactive card callbacks (`card.action.trigger`)**: Synchronous (<3 s) card updates for approval prompts, Clarify single/multi-select and free-text forms, paginated model pickers, and custom button/form forwarding with `gateway.approval_actor` authorization checks.
+
+## Quick Install & Setup
+
+```bash
+# Install from the Hermes Plugin Catalog (once listed)
+hermes plugins install feishu-card2
+
+# Or install directly from GitHub
+hermes plugins install HateYouLittle/hermes-feishu-card2
+
+# Configure FEISHU_CARD2_* credentials interactively
+hermes gateway setup
+```
+
+> Note: Disable the built-in `feishu` platform if you run `feishu_card2` with the same Feishu/Lark bot credentials to avoid duplicate WebSocket listeners.
+
+## Security & Behavior Disclosure
+
+- **External network connections**: Establishes a background WebSocket long connection (`lark-oapi`) and persistent HTTPS REST connections (`httpx.AsyncClient`) to `open.feishu.cn` (or `open.larksuite.com`, or a user-configured HTTPS domain) for bot probing, CardKit v1 streaming, IM messaging, interactive callbacks, and inbound/outbound media transfers.
+- **Credentials & access control**: Reads `FEISHU_CARD2_APP_ID`, `FEISHU_CARD2_APP_SECRET`, and optional `FEISHU_CARD2_*` settings exclusively via Hermes's profile-scoped config/secret helpers (`extra_or_secret`), never directly from `.env` files or other tools' credential stores.
+- **File & media access**: Downloads inbound Feishu images/files/audio into Hermes's temp/media cache directory, uploads explicit `MEDIA:/absolute/path/to/file` attachments referenced in agent replies, and fetches outbound image URLs through Hermes's SSRF-checked HTTP client (`platform_http_client`).
+- **Telemetry & updates**: Zero telemetry or usage reporting; no self-updating code; no runtime monkey-patching of Hermes core.
+
+---
+
+## 中文文档
+
 [Hermes Agent](https://github.com/NousResearch/hermes-agent) 的独立第三方 **飞书 / Lark Card JSON 2.0 & CardKit v1 流式渠道插件**（Manifest v2，插件 ID `feishu-card2`，注册平台名 `feishu_card2`）。
 
 本插件完全遵循 Hermes 公开插件 API（`plugin_api.json` 白名单），无需修改 Hermes 核心源码即可安装启用。

@@ -4,6 +4,7 @@ kind: platform
 manifest_version: 2
 api_version: 1
 version: 0.1.0
+requires_hermes: ">=0.23.0"
 license: MIT
 description: Full Feishu/Lark Card JSON 2.0 & CardKit v1 streaming adapter for Hermes Agent
 tags: [gateway, feishu, lark, card2]
@@ -18,33 +19,33 @@ provides_hooks:
 
 requires_env:
   - name: FEISHU_CARD2_APP_ID
-    description: "飞书/Lark 自建应用 App ID"
+    description: "Feishu/Lark custom app App ID"
     prompt: "Feishu App ID"
     password: false
   - name: FEISHU_CARD2_APP_SECRET
-    description: "飞书/Lark 自建应用 App Secret"
+    description: "Feishu/Lark custom app App Secret"
     prompt: "Feishu App Secret"
     password: true
 
 optional_env:
   - name: FEISHU_CARD2_DOMAIN
-    description: "开放平台区域：feishu（国内 open.feishu.cn）或 lark（国际 open.larksuite.com），默认 feishu"
+    description: "Open platform region: feishu (open.feishu.cn) or lark (open.larksuite.com); defaults to feishu"
     prompt: "Domain (feishu/lark)"
     password: false
   - name: FEISHU_CARD2_HOME_CHANNEL
-    description: "Cron 定时任务默认投递的 chat_id"
+    description: "Default chat_id for Cron scheduled deliveries"
     prompt: "Home chat_id (optional)"
     password: false
   - name: FEISHU_CARD2_ALLOWED_USERS
-    description: "允许对话的用户 open_id 列表（逗号分隔）"
+    description: "Comma-separated allowlist of user open_ids"
     prompt: "Allowed user open_ids"
     password: false
   - name: FEISHU_CARD2_ALLOW_ALL_USERS
-    description: "是否允许所有私聊用户访问（true/false，默认 false）"
+    description: "Allow all direct-message users (true/false; defaults to false)"
     prompt: "Allow all DM users (true/false)"
     password: false
   - name: FEISHU_CARD2_GROUP_ALLOWED_CHATS
-    description: "允许响应的群聊 chat_id 列表（逗号分隔）"
+    description: "Comma-separated allowlist of group chat_ids"
     prompt: "Allowed group chat_ids"
     password: false
 
@@ -52,21 +53,21 @@ config_schema:
   streaming_enabled:
     type: bool
     default: true
-    label: "启用 CardKit 流式卡片"
-    description: "关闭后直接发送静态 Card 2.0 卡片"
+    label: "Enable CardKit streaming cards"
+    description: "When disabled, sends static Card 2.0 cards instead"
   show_thinking:
     type: bool
     default: true
-    label: "显示思考过程折叠区"
+    label: "Show collapsible thinking panel"
   show_tool_timeline:
     type: bool
     default: true
-    label: "显示工具调用进度"
+    label: "Show tool execution progress"
   throttle_ms:
     type: int
     default: 200
-    label: "流式正文刷新节流（毫秒）"
+    label: "Streaming text flush throttle (ms)"
   require_mention_in_group:
     type: bool
     default: true
-    label: "群聊需 @机器人触发"
+    label: "Require @mention in group chats"

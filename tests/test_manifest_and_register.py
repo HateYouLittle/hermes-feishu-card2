@@ -77,6 +77,7 @@ class TestManifestAndRegister(unittest.TestCase):
             "name: feishu-card2",
             "kind: platform",
             "manifest_version: 2",
+            'requires_hermes: ">=0.23.0"',
             "provides_hooks:",
             "FEISHU_CARD2_APP_ID",
             "FEISHU_CARD2_ALLOW_ALL_USERS",
