@@ -1,6 +1,8 @@
 # 飞书 CardKit v1 与 Card JSON 2.0 协议及模板规范
 
-本规范是 `card_stream.py`、`card_builder.py`、`card_budget.py` 与 `card_actions.py` 的唯一协议参考，固化了经实测验证的飞书 OpenAPI 报文结构、频控硬约束与错误处理策略。
+> **状态**：v1.1 协议核验修订版（已对齐飞书官方文档与实测错误码）
+
+本规范是 `card_stream.py`、`card_builder.py`、`card_budget.py` 与 `card_actions.py` 的唯一协议参考，固化了经官方文档与实测验证的飞书 OpenAPI 报文结构、频控硬约束与错误处理策略。
 
 ---
 
@@ -24,7 +26,7 @@
 
 ## 2. CardKit v1 流式更新 4 步标准调用链
 
-> 所有 CardKit 写接口均要求 `sequence` 为单卡严格递增的正整数（1, 2, 3...），且建议附带 `uuid`（`uuid4()`）实现幂等重试。
+> 所有 CardKit 写接口均要求 `sequence` 为单卡严格递增的正整数（1, 2, 3...，int32 范围），并建议附带 `uuid`（`uuid4()`，1–64 字符）实现幂等重试。
 
 ### Step 1：创建流式卡片实体
 - **Endpoint**：`POST /open-apis/cardkit/v1/cards`
@@ -37,8 +39,9 @@
   ```
 - **关键必填项**：卡片 JSON 内必须同时包含：
   - `"schema": "2.0"`
-  - `"config": { "streaming_mode": true, "update_multi": true, "streaming_config": { "print_frequency_ms": { "default": 50 }, "print_step": { "default": 2 }, "print_strategy": "fast" } }`
-- **返回值**：`data.card_id`（单个 `card_id` 仅支持发送一次，有效期 14 天）。
+  - `"config": { "width_mode": "fill", "update_multi": true, "streaming_mode": true, "streaming_config": { "print_frequency_ms": { "default": 50 }, "print_step": { "default": 2 }, "print_strategy": "fast" } }`
+  - **严禁**包含已废弃的 `"wide_screen_mode": true`（在 Schema 2.0 中会触发 `230099`）。
+- **返回值**：`data.card_id`（1–20 字符；单个 `card_id` 仅支持发送一次，有效期 14 天）。
 
 ### Step 2：发送卡片消息（绑定实体）
 - **Endpoint**：
@@ -54,18 +57,22 @@
   ```
 - **实测提示**：对 CardKit 实体消息调用 `GET /im/v1/messages/:id` 时，接口返回降级占位文案（如“请升级客户端查看”）属飞书正常行为，不能据此判定发送失败。
 
-### Step 3：流式更新文本与状态元素
-- **正文增量流式更新**：`PUT /open-apis/cardkit/v1/cards/:card_id/elements/:element_id/content`
+### Step 3：流式更新文本与动态元素
+- **正文流式更新（全量累计文本）**：`PUT /open-apis/cardkit/v1/cards/:card_id/elements/:element_id/content`
   ```json
   {
-    "content": "<当前累计或增量文本，按接口契约保持一致>",
+    "content": "<当前分段的全量累计文本，严禁只传增量 delta>",
     "sequence": 2,
     "uuid": "a0d69e20-1dd1-458b-9525-dfeca4015204"
   }
   ```
-- **整元素替换**（适用于思考区、工具进度区更新，流式开启期间可用）：`PUT /open-apis/cardkit/v1/cards/:card_id/elements/:element_id`
-- **删除占位元素**（首段正文到达后移除“思考中”提示）：`DELETE /open-apis/cardkit/v1/cards/:card_id/elements/:element_id`
-  - **关键坑点**：`sequence` 必须放在 **Request Body** 中，不能放 Query String（否则报 `9499 Missing required parameter: Sequence`）。
+  - **官方打字机机制**：客户端检查“旧文本是否为新文本的前缀子串”——若是，则在末尾以打字机动画追加新增部分；若前缀不同，则直接全量替换（无打字机动画）。**若误传增量 delta，前文会被直接覆盖丢失！**
+  - **分段拆卡游标**：触发 28 KB 拆卡（`ROLLOVER`）后，新卡必须只传 `full_text[segment_start_offset:]`，避免新卡第一帧再次超限。
+  - **代码块渲染约束**：官方明确要求，如果 `content` 包含代码块，**必须去除代码块前后的多余空格**，否则可能导致代码块渲染失败。
+- **动态插入元素**（按需插入 `thinking_panel` / `footer_note`）：`POST /open-apis/cardkit/v1/cards/:card_id/elements`
+- **整元素替换**（适用于思考/工具折叠区更新，流式开启期间可用）：`PUT /open-apis/cardkit/v1/cards/:card_id/elements/:element_id`
+- **删除占位/空元素**（首段正文到达后移除 `status_placeholder`）：`DELETE /open-apis/cardkit/v1/cards/:card_id/elements/:element_id`
+  - **关键坑点**：`sequence` 必须放在 **Request Body** 中，不能放 URL Query String（否则报 `9499 Missing required parameter: Sequence`）。
 
 ### Step 4：关闭流式模式并定稿
 - **Endpoint**：`PATCH /open-apis/cardkit/v1/cards/:card_id/settings`
@@ -77,7 +84,7 @@
     "uuid": "b1e79e20-1dd1-458b-9525-dfeca4015205"
   }
   ```
-- **关键坑点**：`settings` 是 **JSON 字符串**，且关闭流式时**必须包含 `summary.content`**，否则飞书必报 `99992402 field validation failed`。
+- **关键坑点**：`settings` 是 **JSON 字符串**，且关闭流式时**必须包含非空的 `summary.content`**，否则飞书必报 `99992402 field validation failed`。
 
 ---
 
@@ -85,38 +92,44 @@
 
 | 约束 / 错误码 | 触发原因 | 必须落实的工程处理 |
 | --- | --- | --- |
-| 请求体上限 **30 KB** | 卡片 JSON 请求体过大（含标签与转义） | `card_budget.py` 以 **28 KB** 为软上限，超限按 Markdown 段落/代码块边界自动拆卡 |
-| 单卡最多 **200 元素** | 过多工具块、按钮或嵌套容器（容器最多嵌套 5 层） | 软上限设为 **180 元素**；历史工具调用合并为紧凑摘要行，超限封存旧卡并新开续答卡 |
+| `230099` (`parse card json err`) | Schema 2.0 卡片中混用了 1.0 的 `wide_screen_mode` 或非法结构 | Schema 2.0 统一用 `width_mode: "fill"`，严禁出现 `wide_screen_mode` |
+| `200860` / 请求体上限 **30 KB** | 卡片 JSON 请求体过大（含标签与转义） | `card_budget.py` 以 **28 KB** 为软上限，超限按 Markdown 边界自动拆卡 |
+| 单卡最多 **200 元素** / 嵌套 5 层 | 过多工具块、按钮或嵌套容器；`collapsible_panel` 内嵌 `form` | 软上限 **180 元素**；历史工具合并为摘要行；禁止在折叠面板内嵌 `form` |
+| `element_id` 格式约束 | 含非法字符、非字母开头或超过 **20 字符** | 统一正则校验 `^[a-zA-Z][a-zA-Z0-9_]{0,19}$` |
 | `11310` (`card table number over limit`) | 单卡 Markdown 表格超过 **5 个** | 渲染前扫描表格数，第 6 个起自动降级为代码块 |
 | 单卡 **10 QPS** / 群聊 **5 QPS** | 高频透传 LLM Token Delta | 按 `card_id` 加串行锁 + 200ms 正文节流 + 1000ms 思考/工具合并窗口 |
-| `300309` (`streaming mode is closed`) | 建卡时未设 `streaming_mode: true` 或已关流后继续追加 | 建卡强制开启 `streaming_mode: true`；关流或打断后状态机置 `CLOSED`，丢弃滞后帧 |
-| `99992402` (`field validation failed`) | `PATCH /settings` 缺少 `summary` 或 JSON 字段不合法 | 关流工具函数强制注入非空 `summary.content` 与 `uuid4` |
+| `200850` (`Card streaming timeout`) | 长工具/慢推理轮次导致飞书自动关闭流式模式 | 优先尝试一次 `PATCH /settings` 重开 `streaming_mode: true`；失败则 `ROLLOVER` 封存旧卡并新开续答卡 |
+| `200810`（卡片正在交互中） | 卡片交互回调进行中尝试流式更新 | 审批/Clarify/选择器一律独立发卡，不与流式卡混用；若遇 `200810` 则退避重试或转新卡 |
+| `300302` (`update_multi is false`) | 流式模式下未设 `update_multi: true` | 建卡与更新强制设置 `"update_multi": true` |
+| `300309` (`Card streaming closed`) | 建卡未开 `streaming_mode: true` 或关流后滞后帧继续写入 | 建卡强制开启 `streaming_mode: true`；关流或打断后状态机置 `CLOSED` 丢弃滞后帧 |
+| `300317`（`sequence` 未连续递增） | 并发写同一张卡导致 `sequence` 乱序或重复 | 单卡强串行 `asyncio.Lock` + 单调递增整数计数器 |
+| `99992402` (`field validation failed`) | `PATCH /settings` 缺少 `summary` 或 JSON 字段不合法 | 关流函数强制注入非空 `summary.content` 与 `uuid4` |
 | `9499` (`Missing required parameter: Sequence`) | `DELETE /elements/:id` 把 `sequence` 放到了 URL query | 统一通过 JSON Body 传递 `sequence` |
-| `230072`（消息编辑超 20 次） | 误用 `im.v1.message.update` 做流式输出 | 主路径完全走 CardKit v1；仅在非流式降级时发静态卡，不循环 edit |
+| `230072`（消息编辑超 20 次） | 误用 `im.v1.message.update` 做流式输出 | 主路径完全走 CardKit v1；非流式降级只发静态卡，不循环 edit |
 | `99992354`（非法 `open_message_id`） | 回调中误把 `action.token` 当成回复目标 `message_id` | 回复锚点严格取 `event.context.open_message_id`，为空则直接发新消息 |
-| 回调 **3 秒超时** / 流式交互冲突 | 回调同步阻塞，或在 `streaming_mode=true` 时触发交互 | 回调立即返回 Toast ACK；审批/Clarify/选择器一律独立发卡，不与流式卡混用 |
+| 回调 **3 秒超时** | 回调处理器同步阻塞或未及时回写响应帧 | 3 秒内同步返回 `P2CardActionTriggerResponse`（Toast 或终态卡片替换），耗时逻辑异步执行 |
 
 ---
 
 ## 4. 六类标准 Card JSON 2.0 模板规范
 
-所有卡片均使用 `"schema": "2.0"`，且全局设置 `"update_multi": true`。
+所有卡片均使用 `"schema": "2.0"`，全局配置 `"width_mode": "fill"` 与 `"update_multi": true`；所有 `element_id` 严格控制在 20 字符以内。
 
-### 4.1 流式对话卡（Streaming Reply Card）
-元素 ID 约定（固定命名便于 CardKit 精准定位）：
-- `status_placeholder`：`markdown`（建卡初始占位，如 `⏳ 正在思考…`，首字到达后删除或替换）
-- `thinking_panel`：`collapsible_panel`（默认折叠，内含 `thinking_md` 展示推理过程）
-- `tools_panel`：`collapsible_panel`（默认折叠，内含 `tools_md` 展示工具名称、耗时、状态图标）
-- `md_body`：`markdown`（主正文流式输出区）
-- `footer_note`：`markdown`（定稿后可选展示模型名、耗时与 Token 摘要，灰色小字）
+### 4.1 流式对话卡（Streaming Reply Card，走 CardKit v1）
 
-最小建卡骨架：
+元素 ID 约定（全部 `<= 20` 字符，且与下方结构严格一致）：
+- `status_placeholder`（18 字符）：建卡初始占位 `markdown`，首段正文到达后通过 `DELETE` 移除
+- `md_body`（7 字符）：主正文流式输出 `markdown`（**唯一必选主区**）
+- `thinking_panel`（14 字符，**按需动态插入**）：仅在收到思考或工具事件时通过 `POST /elements` 插入到 `md_body` 之前，内部包含 `thinking_md`（11 字符）与 `tools_md`（8 字符）
+- `footer_note`（11 字符，**定稿按需插入**）：流结束后可选插入模型名、耗时与 Token 摘要（灰色小字）
+
+最小建卡骨架（无多余空折叠框，避免污染简单问答）：
 
 ```json
 {
   "schema": "2.0",
   "config": {
-    "wide_screen_mode": true,
+    "width_mode": "fill",
     "update_multi": true,
     "streaming_mode": true,
     "streaming_config": {
@@ -133,26 +146,6 @@
         "content": "⏳ 正在理解你的请求…"
       },
       {
-        "tag": "collapsible_panel",
-        "element_id": "thinking_panel",
-        "expanded": false,
-        "header": {
-          "title": { "tag": "plain_text", "content": "思考与工具过程" }
-        },
-        "elements": [
-          {
-            "tag": "markdown",
-            "element_id": "thinking_md",
-            "content": ""
-          },
-          {
-            "tag": "markdown",
-            "element_id": "tools_md",
-            "content": ""
-          }
-        ]
-      },
-      {
         "tag": "markdown",
         "element_id": "md_body",
         "content": ""
@@ -162,8 +155,47 @@
 }
 ```
 
-### 4.2 高危命令审批卡（Exec Approval Card）
-- **独立卡片**（`streaming_mode: false`），顶部 `header` 使用 `orange` / `red` 警示模板。
+按需动态插入的 `thinking_panel` 组件结构（注意：`collapsible_panel` 内部禁止嵌套 `form` 组件）：
+
+```json
+{
+  "tag": "collapsible_panel",
+  "element_id": "thinking_panel",
+  "expanded": false,
+  "header": {
+    "title": { "tag": "plain_text", "content": "思考与工具过程" },
+    "vertical_align": "center",
+    "icon": {
+      "tag": "standard_icon",
+      "token": "down-small-ccm_outlined",
+      "size": "16px 16px"
+    },
+    "icon_position": "right",
+    "icon_expanded_angle": -180
+  },
+  "border": {
+    "color": "grey",
+    "corner_radius": "5px"
+  },
+  "vertical_spacing": "8px",
+  "padding": "8px 8px 8px 8px",
+  "elements": [
+    {
+      "tag": "markdown",
+      "element_id": "thinking_md",
+      "content": ""
+    },
+    {
+      "tag": "markdown",
+      "element_id": "tools_md",
+      "content": ""
+    }
+  ]
+}
+```
+
+### 4.2 高危命令审批卡（Exec Approval Card，走静态 Card 2.0）
+- **发送通道**：通过 `im.v1.message.create` 发送**独立静态 Card JSON 2.0**（不走 CardKit 流式实体，避免交互与流式冲突），顶部 `header` 使用 `orange` / `red` 警示模板。
 - 完整展示待执行命令（代码块）与触发原因，满足 Hermes `send_exec_approval` 解除 Deny-only 标记的要求。
 - 按钮 `value` 统一协议：
   ```json
@@ -175,23 +207,23 @@
   }
   ```
 - 提供 4 个标准按钮：`允许一次`（`once`，`primary`）、`本会话允许`（`session`，`default`）、`始终允许`（`always`，`default`）、`拒绝`（`deny`，`danger`）。
-- 结算后通过回调响应或 `im.v1.message.patch` 将卡片替换为终态（移除按钮，显示审批人、决策与时间）。
+- **终态更新**：在 `card.action.trigger` 回调响应（`P2CardActionTriggerResponse`）中**直接同步返回无按钮的终态 Card JSON 2.0**（标注审批人、决策与时间）；仅在异步后续需要补充结果时才回退到 `im.v1.message.patch`。
 
-### 4.3 Clarify 澄清提问卡（Clarify Card）
-- **独立卡片**，展示问题正文与选项按钮列表。
+### 4.3 Clarify 澄清提问卡（Clarify Card，走静态 Card 2.0）
+- **独立静态卡片**，展示问题正文与选项按钮列表。
 - 单选模式：每个选项一个按钮，`value` 携带 `{"hermes_route": "clarify", "clarify_id": "...", "choice_index": 0}`；额外附带“其他（自定义回复）”按钮（`action: "custom_text"`，触发 `mark_awaiting_text`）。
-- 多选模式：使用 Card 2.0 `form` 容器 + 复选/多选组件 + 提交按钮，从 `action.form_value` 读取选中集合并汇总结算。
+- 多选模式：使用 Card 2.0 `form` 容器（位于卡片顶层 `body.elements`，不可放进 `collapsible_panel`）+ 复选/多选组件 + 提交按钮，从 `action.form_value` 读取选中集合并汇总结算，回调响应同步替换为已作答终态卡。
 
-### 4.4 模型 / 选项选择器卡（Model & Choice Picker Card）
-- **独立卡片**，结合 `list_session_model_picker_providers` 渲染当前 Provider 与模型分页按钮（或 `select_static` 下拉选择）。
+### 4.4 模型 / 选项选择器卡（Model & Choice Picker Card，走静态 Card 2.0）
+- **独立静态卡片**，结合 `list_session_model_picker_providers` 渲染当前 Provider 与模型分页按钮（或 `select_static` 下拉选择）。
 - `value` 携带 `{"hermes_route": "picker", "picker_id": "...", "provider": "...", "model": "...", "page": 1}`。
-- 切换分页时直接在回调内返回刷新后的卡片 JSON；选中确认后结算并更新为终态摘要。
+- 切换分页或确认选择时，均在回调响应中直接同步返回更新后的 Card JSON 2.0。
 
-### 4.5 Slash 命令确认卡（Slash Confirm Card）
-- 适用于 `/new`、`/reset`、`/undo` 等破坏性或状态切换命令。
-- 按钮携带 `{"hermes_route": "slash_confirm", "confirm_id": "...", "decision": "confirm|cancel"}`，经 `slash_confirm_refusal` 校验后结算。
+### 4.5 Slash 命令确认卡（Slash Confirm Card，走静态 Card 2.0）
+- 适用于 `/new`、`/reset`、`/undo` 等破坏性或状态切换命令（通过运行时特性探测接入，缺失时自动回退 Hermes 原生文本确认）。
+- 按钮携带 `{"hermes_route": "slash_confirm", "confirm_id": "...", "decision": "confirm|cancel"}`，经 `slash_confirm_refusal` 校验后结算并同步返回终态卡。
 
-### 4.6 Cron 与独立投递卡（Cron / Standalone Delivery Card）
+### 4.6 Cron 与独立投递卡（Cron / Standalone Delivery Card，走静态 Card 2.0）
 - 顶部 `header` 标注任务名称与执行时间（`blue` / `green` / `red` 按成功或失败区分）。
 - 正文经过 `card_budget.py` 检查与拆卡；若附带媒体文件，先上传文件再补充附件消息。
 
@@ -208,7 +240,7 @@
 - `form_value`: `event.action.form_value`（`dict | None`，Card 2.0 表单输入）
 
 路由优先级：
-1. 若 `action_value.get("hermes_route")` 命中 `approval` / `clarify` / `picker` / `slash_confirm`，走对应内置状态机与 `gateway.approval_actor` 鉴权。
+1. 若 `action_value.get("hermes_route")` 命中 `approval` / `clarify` / `picker` / `slash_confirm`，走对应内置状态机与 `gateway.approval_actor` 鉴权，并优先在 `P2CardActionTriggerResponse` 中同步返回更新后的卡片 JSON。
 2. 否则视为**自定义交互卡片 / 表单提交**：
    - 将 `action_tag`、`action_value`、`form_value` 序列化为普通文本消息（如 `[Feishu Card Action] tag=button value={...} form_value={...}`，**禁止以 `/` 开头**）。
    - 构造 `MessageEvent(text=..., message_type=MessageType.TEXT, message_id=open_message_id or "")` 投递给 `self.handle_message(event)`。
