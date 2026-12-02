@@ -389,6 +389,127 @@ class TestAdapterE2EMock(unittest.IsolatedAsyncioTestCase):
         finally:
             await adapter.disconnect()
 
+    async def test_status_notice_strict_thread_and_concurrent_thread_isolation(self) -> None:
+        from hermes_feishu_card2.card_stream import VIRTUAL_STATUS_MSG_PREFIX
+
+        tr = MockE2ETransport()
+        cfg = PlatformConfig(enabled=True, extra={"app_id": "cli_e2e", "app_secret": "sec_e2e"})
+        adapter = FeishuCard2Adapter(cfg, get_plugin_config=lambda _k, d=None: d, transport=tr)
+        adapter._acquire_platform_lock = MagicMock(return_value=True)
+        adapter._release_platform_lock = MagicMock()
+        adapter._bot_open_id = "ou_bot_e2e"
+        adapter.handle_message = AsyncMock()
+        await adapter.connect()
+        try:
+            # 1a. Only thread ("oc_group", "omt_thread") active -> main-chat notice (thread_id=None) must NOT match
+            adapter.remember_message_thread("om_t1", "omt_thread")
+            await adapter.send_stream_frame("Thread reply", finalize=False, chat_id="oc_group", reply_to="om_t1")
+            s_thread = adapter._stream_manager._find_active_session("oc_group", "omt_thread")
+            assert s_thread is not None
+
+            res_main_none = await adapter._stream_manager.update_status_notice(
+                "oc_group",
+                "⏳ Working — 3 min — main-chat status",
+                thread_id=None,
+            )
+            self.assertIsNone(res_main_none)
+            self.assertEqual(s_thread._status_notice, "")
+
+            main_hb = await adapter.send(
+                "oc_group",
+                "⏳ Working — 3 min — iteration 5/500, terminal",
+                metadata={"_interim_send": True},
+            )
+            self.assertTrue(main_hb.success)
+            self.assertFalse((main_hb.message_id or "").startswith(VIRTUAL_STATUS_MSG_PREFIX))
+            self.assertEqual(s_thread._status_notice, "")
+            await adapter.send_stream_frame("Thread done.", finalize=True, chat_id="oc_group", reply_to="om_t1")
+
+            # 1b. Only main chat ("oc_group", "") active -> thread-scoped notice must NOT match
+            await adapter.send_stream_frame("Main reply", finalize=False, chat_id="oc_group", reply_to="om_main_1")
+            s_main = adapter._stream_manager._find_active_session("oc_group", None)
+            assert s_main is not None
+
+            res_thread_none = await adapter._stream_manager.update_status_notice(
+                "oc_group",
+                "⏳ Working — 3 min — unrelated thread",
+                thread_id="omt_other",
+            )
+            self.assertIsNone(res_thread_none)
+            self.assertEqual(s_main._status_notice, "")
+            await adapter.send_stream_frame("Main done.", finalize=True, chat_id="oc_group", reply_to="om_main_1")
+
+            # 2. Concurrent threads ("oc_group", "omt_1") and ("oc_group", "omt_2") stay strictly isolated
+            tr.calls.clear()
+            adapter.remember_message_thread("om_c1", "omt_1")
+            adapter.remember_message_thread("om_c2", "omt_2")
+            await adapter.send_stream_frame("T1 start", finalize=False, chat_id="oc_group", reply_to="om_c1")
+            await adapter.send_stream_frame("T2 start", finalize=False, chat_id="oc_group", reply_to="om_c2")
+            s1 = adapter._stream_manager._find_active_session("oc_group", "omt_1")
+            s2 = adapter._stream_manager._find_active_session("oc_group", "omt_2")
+            assert s1 is not None and s2 is not None
+            self.assertNotEqual(s1.card_id, s2.card_id)
+
+            hb1 = await adapter.send(
+                "oc_group",
+                "⏳ Working — 3 min — iteration 11/500, terminal",
+                reply_to="om_c1",
+                metadata={"_interim_send": True},
+            )
+            self.assertTrue(hb1.success)
+            self.assertEqual(hb1.message_id, f"{VIRTUAL_STATUS_MSG_PREFIX}oc_group|omt_1")
+            self.assertEqual(s1._status_notice, "⏳ Working — 3 min — iteration 11/500, terminal")
+            self.assertEqual(s2._status_notice, "")
+
+            hb2 = await adapter.send(
+                "oc_group",
+                "⏳ Working — 3 min — iteration 22/500, search",
+                reply_to="om_c2",
+                metadata={"_interim_send": True},
+            )
+            self.assertTrue(hb2.success)
+            self.assertEqual(hb2.message_id, f"{VIRTUAL_STATUS_MSG_PREFIX}oc_group|omt_2")
+            self.assertEqual(s2._status_notice, "⏳ Working — 3 min — iteration 22/500, search")
+
+            # Absent thread omt_3 must return None rather than falling back to omt_1 or omt_2
+            res_missing = await adapter._stream_manager.update_status_notice(
+                "oc_group",
+                "⏳ Working — 3 min — thread 3",
+                thread_id="omt_3",
+            )
+            self.assertIsNone(res_missing)
+
+            # edit_message on hb1 updates only s1.card_id
+            tr.calls.clear()
+            ed1 = await adapter.edit_message(
+                "oc_group",
+                hb1.message_id or "",
+                "⏳ Working — 6 min — iteration 15/500, terminal",
+            )
+            self.assertTrue(ed1.success)
+            self.assertEqual(s1._status_notice, "⏳ Working — 6 min — iteration 15/500, terminal")
+            self.assertEqual(s2._status_notice, "⏳ Working — 3 min — iteration 22/500, search")
+            put_cards = [
+                c["paths"]["card_id"]
+                for c in tr.calls
+                if c["method"] == "PUT" and c["uri"].endswith("/elements/:element_id/content")
+            ]
+            self.assertEqual(put_cards, [s1.card_id])
+
+            # Finalize thread 1 while thread 2 remains active: stale hb1 edit must fail, NOT bleed into thread 2
+            await adapter.send_stream_frame("T1 final.", finalize=True, chat_id="oc_group", reply_to="om_c1")
+            stale_ed1 = await adapter.edit_message(
+                "oc_group",
+                hb1.message_id or "",
+                "⏳ Working — 9 min — iteration 19/500, terminal",
+            )
+            self.assertFalse(stale_ed1.success)
+            self.assertEqual(s2._status_notice, "⏳ Working — 3 min — iteration 22/500, search")
+
+            await adapter.send_stream_frame("T2 final.", finalize=True, chat_id="oc_group", reply_to="om_c2")
+        finally:
+            await adapter.disconnect()
+
 
 if __name__ == "__main__":
     unittest.main()

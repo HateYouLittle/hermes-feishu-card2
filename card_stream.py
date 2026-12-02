@@ -954,13 +954,11 @@ class CardStreamManager:
         chat_id: str,
         thread_id: Optional[str] = None,
     ) -> Optional[CardStreamSession]:
+        """Return the active stream session for the exact ``(chat_id, thread_id)`` scope only."""
         key = self._key(chat_id, thread_id)
         session = self._sessions.get(key)
         if session is not None and session.can_accept_status_notice():
             return session
-        for (cid, _tid), candidate in self._sessions.items():
-            if cid == chat_id and candidate.can_accept_status_notice():
-                return candidate
         return None
 
     async def update_status_notice(
