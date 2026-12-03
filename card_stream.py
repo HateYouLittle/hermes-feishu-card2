@@ -28,10 +28,13 @@ from .card_builder import (
     build_thinking_panel_element,
 )
 from .config import (
+    DEFAULT_LANGUAGE,
     DEFAULT_THINKING_THROTTLE_MS,
     DEFAULT_THROTTLE_MS,
     MAX_CARD_BYTES,
+    normalize_language,
 )
+from .i18n import t
 
 logger = logging.getLogger(__name__)
 
@@ -186,6 +189,7 @@ class CardStreamSession:
         thinking_throttle_ms: int = DEFAULT_THINKING_THROTTLE_MS,
         qps_limit: float = 10.0,
         max_card_bytes: int = MAX_CARD_BYTES,
+        language: str = DEFAULT_LANGUAGE,
         fallback_send_fn: Optional[Callable[[str, str, Optional[str], Optional[str]], Awaitable[bool]]] = None,
         loop: Optional[asyncio.AbstractEventLoop] = None,
     ) -> None:
@@ -198,6 +202,7 @@ class CardStreamSession:
         self.throttle_ms = max(0, int(throttle_ms))
         self.thinking_throttle_ms = max(0, int(thinking_throttle_ms))
         self.max_card_bytes = max_card_bytes
+        self.language = normalize_language(language)
         self._fallback_send_fn = fallback_send_fn
         self.loop = loop
 
@@ -284,9 +289,10 @@ class CardStreamSession:
 
     def _build_card_budget_probe(self, markdown_segment: str) -> dict[str, Any]:
         return build_streaming_card(
-            title=f"回复（续 {self._part_index}）" if self._part_index > 1 else None,
+            title=t("stream_reply_cont_title", self.language, part=self._part_index) if self._part_index > 1 else None,
             body_text=markdown_segment,
-            summary_text=markdown_segment[:60] if markdown_segment else "正在生成回复…",
+            summary_text=markdown_segment[:60] if markdown_segment else t("stream_summary_generating", self.language),
+            lang=self.language,
         )
 
     async def handle_frame(self, text: str, *, finalize: bool = False) -> bool:
@@ -337,7 +343,7 @@ class CardStreamSession:
         if finalize:
             self._cancel_timers()
             if not self.full_text.strip() and clean_text.strip() == "✅" and self._tool_entries:
-                self.full_text = "已完成处理。"
+                self.full_text = t("stream_completed_body", self.language)
             elif clean_text:
                 self.full_text = clean_text
             return await self._finalize_stream()
@@ -385,8 +391,9 @@ class CardStreamSession:
             self._tool_entries.append({"tool": tool_name, "preview": "", "status": new_status})
         await self._maybe_flush_panel()
 
-    async def interrupt(self, reason: str = "已中断生成") -> None:
+    async def interrupt(self, reason: Optional[str] = None) -> None:
         """Stop timers and finalize card cleanly on /stop or message preemption."""
+        resolved_reason = reason if reason is not None else t("stream_interrupted", self.language)
         self._interrupted = True
         self._cancel_timers()
         if self.state == StreamState.CLOSED:
@@ -400,11 +407,11 @@ class CardStreamSession:
                 return
             self.state = StreamState.FINALIZING
             seg = prepare_card_markdown(self._current_raw_segment())
-            final_body = f"{seg}\n\n> [{reason}]" if seg.strip() else f"> [{reason}]"
+            final_body = f"{seg}\n\n> [{resolved_reason}]" if seg.strip() else f"> [{resolved_reason}]"
             await self._put_content_with_recovery(EL_MD_BODY, final_body)
             if not self._status_deleted:
                 await self._delete_element_safe(EL_STATUS_PLACEHOLDER)
-            await self._patch_settings_safe(streaming_mode=False, summary=reason)
+            await self._patch_settings_safe(streaming_mode=False, summary=resolved_reason)
             self.state = StreamState.CLOSED
 
     async def _create_initial_card(self, *, title: Optional[str] = None) -> bool:
@@ -417,7 +424,7 @@ class CardStreamSession:
         self._last_sent_body = ""
         self._last_sent_thinking = ""
         self._last_sent_tools = ""
-        card_dict = build_streaming_card(title=title)
+        card_dict = build_streaming_card(title=title, lang=self.language)
         card_json = json.dumps(card_dict, ensure_ascii=False)
         try:
             await self._bucket.acquire()
@@ -530,7 +537,7 @@ class CardStreamSession:
         await self._put_content_with_recovery(EL_MD_BODY, head_prepared or " ")
         await self._patch_settings_safe(
             streaming_mode=False,
-            summary=head_prepared[:60] if head_prepared else f"第 {self._part_index} 段回复",
+            summary=head_prepared[:60] if head_prepared else t("stream_part_summary", self.language, part=self._part_index),
         )
 
         consumed_from_full = max(1, cut - len(self._carry_prefix))
@@ -538,7 +545,7 @@ class CardStreamSession:
         self._carry_prefix = carry_prefix
         self._part_index += 1
 
-        created = await self._create_initial_card(title=f"续答（{self._part_index}）")
+        created = await self._create_initial_card(title=t("stream_cont_title", self.language, part=self._part_index))
         if not created:
             self.state = StreamState.FALLBACK_STATIC
             if is_final:
@@ -586,7 +593,7 @@ class CardStreamSession:
                 await self._delete_element_safe(EL_STATUS_PLACEHOLDER)
 
             seg = self._last_sent_body or prepare_card_markdown(self._current_raw_segment())
-            summary = " ".join(seg.split()).strip()[:60] or "已完成回复"
+            summary = " ".join(seg.split()).strip()[:60] or t("stream_summary_completed", self.language)
             await self._patch_settings_safe(streaming_mode=False, summary=summary)
             self.state = StreamState.CLOSED
             return True
@@ -597,7 +604,11 @@ class CardStreamSession:
         chunks = split_markdown_for_cards(remaining_raw, max_bytes=self.max_card_bytes)
         all_ok = True
         for idx, chunk in enumerate(chunks):
-            title = f"续答（{self._part_index + idx}）" if (self._part_index > 1 or idx > 0) else None
+            title = (
+                t("stream_cont_title", self.language, part=self._part_index + idx)
+                if (self._part_index > 1 or idx > 0)
+                else None
+            )
             card = build_static_card(chunk, title=title, summary=chunk[:60], prepare_markdown=False)
             card_json = json.dumps(card, ensure_ascii=False)
             if self._fallback_send_fn is not None:
@@ -660,6 +671,7 @@ class CardStreamSession:
                 expanded=False,
                 include_thinking=has_thinking,
                 include_tools=has_tools,
+                lang=self.language,
             )
             res = await self._post_elements_safe(
                 target_element_id=EL_MD_BODY,
@@ -682,6 +694,7 @@ class CardStreamSession:
                 expanded=False,
                 include_thinking=has_thinking,
                 include_tools=has_tools,
+                lang=self.language,
             )
             res = await self._put_element_safe(EL_THINKING_PANEL, panel)
             if res.ok:
@@ -719,7 +732,10 @@ class CardStreamSession:
                 return "ok"
 
         if res.code == ERR_STREAM_TIMEOUT_CLOSED:
-            reopened = await self._patch_settings_safe(streaming_mode=True, summary=content[:60] or "继续生成…")
+            reopened = await self._patch_settings_safe(
+                streaming_mode=True,
+                summary=content[:60] or t("stream_summary_continuing", self.language),
+            )
             if reopened:
                 retry = await self._put_content_simple(element_id, content)
                 if retry.ok:
@@ -809,7 +825,11 @@ class CardStreamSession:
             return False
         await self._bucket.acquire()
         seq = self._next_sequence()
-        settings_str = build_settings_payload(streaming_mode=streaming_mode, summary=summary)
+        settings_str = build_settings_payload(
+            streaming_mode=streaming_mode,
+            summary=summary,
+            lang=self.language,
+        )
         res = await self.transport.request_json(
             "PATCH",
             "/open-apis/cardkit/v1/cards/:card_id/settings",
@@ -918,6 +938,7 @@ class CardStreamManager:
                 show_thinking=settings.show_thinking,
                 show_tool_timeline=settings.show_tool_timeline,
                 throttle_ms=settings.throttle_ms,
+                language=settings.language,
                 fallback_send_fn=_fallback_send,
                 loop=loop,
             )
@@ -935,7 +956,12 @@ class CardStreamManager:
             self._registry.unregister_stream(session)
         return ok
 
-    async def interrupt_for_chat(self, chat_id: str, thread_id: Optional[str] = None, reason: str = "已中断生成") -> None:
+    async def interrupt_for_chat(
+        self,
+        chat_id: str,
+        thread_id: Optional[str] = None,
+        reason: Optional[str] = None,
+    ) -> None:
         key = self._key(chat_id, thread_id)
         session = self._sessions.pop(key, None)
         if session is None and thread_id:

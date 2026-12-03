@@ -34,6 +34,7 @@ from .config import (
     resolve_behavior_settings,
     resolve_credentials,
 )
+from .i18n import HEARTBEAT_EXTRA_MARKERS, t
 from .media import (
     cache_inbound_resource,
     download_remote_bytes,
@@ -89,7 +90,7 @@ def _is_working_heartbeat_text(content: str) -> bool:
         )
     ):
         return False
-    return any(marker in lowered for marker in ("—", "——", "iteration", " min", "分钟", "分鐘"))
+    return any(marker in lowered for marker in ("—", "——", "iteration", " min", *HEARTBEAT_EXTRA_MARKERS))
 
 
 def build_static_card_envelope(markdown_text: str, *, title: Optional[str] = None, template: str = "blue") -> str:
@@ -259,6 +260,7 @@ class FeishuCard2Adapter(BasePlatformAdapter):
                     self._creds.app_id,
                     self._creds.app_secret,
                     self._creds.domain,
+                    language_getter=lambda: self.behavior_settings.language,
                 )
             self.transport.ensure_client()
             bot_info = await self.transport.probe_bot_info_raw()
@@ -345,7 +347,11 @@ class FeishuCard2Adapter(BasePlatformAdapter):
         metadata: Any = None,
     ) -> None:
         thread_id = metadata.get("thread_id") if isinstance(metadata, dict) else None
-        await self._stream_manager.interrupt_for_chat(chat_id, thread_id=thread_id, reason="已中断生成")
+        await self._stream_manager.interrupt_for_chat(
+            chat_id,
+            thread_id=thread_id,
+            reason=t("stream_interrupted", self.behavior_settings.language),
+        )
 
     async def send(
         self,
@@ -387,8 +393,13 @@ class FeishuCard2Adapter(BasePlatformAdapter):
         chunks = split_markdown_for_cards(content or "")
         last_msg_id = ""
         last_raw: Any = None
+        lang = self.behavior_settings.language
         for idx, chunk in enumerate(chunks):
-            title = f"续（{idx + 1}/{len(chunks)}）" if len(chunks) > 1 and idx > 0 else meta.get("title")
+            title = (
+                t("static_cont_title", lang, idx=idx + 1, total=len(chunks))
+                if len(chunks) > 1 and idx > 0
+                else meta.get("title")
+            )
             card = build_static_card(
                 chunk,
                 title=title,
@@ -730,6 +741,7 @@ class FeishuCard2Adapter(BasePlatformAdapter):
             session_key=session_key,
             request_id=request_id,
             actions=getattr(prompt, "actions", None),
+            lang=self.behavior_settings.language,
         )
         meta = dict(getattr(prompt, "metadata", None) or {})
         meta["card_json"] = json.dumps(card, ensure_ascii=False)
@@ -752,6 +764,7 @@ class FeishuCard2Adapter(BasePlatformAdapter):
             question=question,
             choices=choices,
             multi_select=multi_select,
+            lang=self.behavior_settings.language,
         )
         meta["card_json"] = json.dumps(card, ensure_ascii=False)
         res = await self.send(chat_id, question, metadata=meta)
@@ -767,7 +780,7 @@ class FeishuCard2Adapter(BasePlatformAdapter):
         if not entry:
             return
         msg_id, _question = entry
-        card = build_clarify_retired_card(notice)
+        card = build_clarify_retired_card(notice, lang=self.behavior_settings.language)
         try:
             await self.transport.patch_message(msg_id, json.dumps(card, ensure_ascii=False))
         except Exception as exc:
@@ -784,12 +797,14 @@ class FeishuCard2Adapter(BasePlatformAdapter):
         metadata: Optional[dict[str, Any]] = None,
     ) -> SendResult:
         """Send paginated interactive model picker card."""
+        lang = self.behavior_settings.language
         picker_id = f"mp_{uuid.uuid4().hex[:10]}"
+        picker_title = t("model_picker_title", lang)
         state = ActivePickerState(
             picker_id=picker_id,
             kind="model",
             chat_id=chat_id,
-            title="选择模型",
+            title=picker_title,
             on_selected=on_model_selected,
             providers=list(providers or ()),
             current_model=current_model,
@@ -804,10 +819,11 @@ class FeishuCard2Adapter(BasePlatformAdapter):
             current_provider=current_provider,
             selected_provider=current_provider,
             page=0,
+            lang=lang,
         )
         meta = dict(metadata or {})
         meta["card_json"] = json.dumps(card, ensure_ascii=False)
-        res = await self.send(chat_id, "选择模型", metadata=meta)
+        res = await self.send(chat_id, picker_title, metadata=meta)
         if res.success and res.message_id:
             state.message_id = res.message_id
         return res
@@ -822,12 +838,14 @@ class FeishuCard2Adapter(BasePlatformAdapter):
         metadata: Optional[dict[str, Any]] = None,
     ) -> SendResult:
         """Send paginated generic choice picker card."""
+        lang = self.behavior_settings.language
         picker_id = f"cp_{uuid.uuid4().hex[:10]}"
+        resolved_title = title or t("picker_default_title", lang)
         state = ActivePickerState(
             picker_id=picker_id,
             kind="choice",
             chat_id=chat_id,
-            title=title or "请选择",
+            title=resolved_title,
             on_selected=on_choice_selected,
             choices=list(choices or ()),
         )
@@ -837,10 +855,11 @@ class FeishuCard2Adapter(BasePlatformAdapter):
             title=state.title,
             choices=state.choices,
             page=0,
+            lang=lang,
         )
         meta = dict(metadata or {})
         meta["card_json"] = json.dumps(card, ensure_ascii=False)
-        res = await self.send(chat_id, title or "请选择", metadata=meta)
+        res = await self.send(chat_id, resolved_title, metadata=meta)
         if res.success and res.message_id:
             state.message_id = res.message_id
         return res

@@ -12,6 +12,7 @@ from .card_budget import (
     sanitize_card_schema2,
     validate_element_id,
 )
+from .i18n import get_approval_choice_label, t
 
 EL_STATUS_PLACEHOLDER = validate_element_id("status_placeholder")
 EL_THINKING_PANEL = validate_element_id("thinking_panel")
@@ -25,22 +26,25 @@ def build_streaming_card(
     *,
     title: Optional[str] = None,
     template: str = "blue",
-    status_text: str = "正在思考与组织回复…",
+    status_text: Optional[str] = None,
     body_text: str = "",
-    summary_text: str = "正在生成回复…",
+    summary_text: Optional[str] = None,
     print_frequency_ms: int = 50,
     print_step: int = 2,
+    lang: Optional[str] = None,
 ) -> dict[str, Any]:
     """Build the initial CardKit v1 Schema 2.0 streaming card.
 
     Does NOT pre-insert an empty ``thinking_panel``; thinking/tool panels are
     inserted on demand via ``POST .../elements`` only if reasoning or tool events arrive.
     """
+    resolved_status = status_text if status_text else t("stream_status_thinking", lang)
+    resolved_summary = (summary_text or t("stream_summary_generating", lang)).strip()[:60]
     elements: list[dict[str, Any]] = [
         {
             "tag": "markdown",
             "element_id": EL_STATUS_PLACEHOLDER,
-            "content": f"<font color='grey'>{status_text}</font>",
+            "content": f"<font color='grey'>{resolved_status}</font>",
         },
         {
             "tag": "markdown",
@@ -59,7 +63,7 @@ def build_streaming_card(
                 "print_strategy": "fast",
             },
             "summary": {
-                "content": (summary_text or "正在生成回复…").strip()[:60],
+                "content": resolved_summary,
             },
         },
         "body": {
@@ -82,11 +86,12 @@ def build_thinking_panel_element(
     title: Optional[str] = None,
     include_thinking: bool = True,
     include_tools: bool = True,
+    lang: Optional[str] = None,
 ) -> dict[str, Any]:
     """Build the on-demand collapsible panel inserted before ``md_body``.
 
     Only renders sections that actually have non-empty content so a model without
-    reasoning output never displays a stale ``思考中…`` placeholder.
+    reasoning output never displays a stale ``Thinking...`` placeholder.
     """
     clean_thinking = thinking_text.strip()
     clean_tools = tools_text.strip()
@@ -120,13 +125,13 @@ def build_thinking_panel_element(
     if title:
         resolved_title = title
     elif include_thinking and clean_thinking and include_tools and clean_tools:
-        resolved_title = "思考与工具执行过程"
+        resolved_title = t("panel_title_thinking_and_tools", lang)
     elif include_tools and clean_tools:
-        resolved_title = "工具执行过程"
+        resolved_title = t("panel_title_tools", lang)
     elif include_thinking and clean_thinking:
-        resolved_title = "思考过程"
+        resolved_title = t("panel_title_thinking", lang)
     else:
-        resolved_title = "思考与工具执行过程"
+        resolved_title = t("panel_title_thinking_and_tools", lang)
 
     return {
         "tag": "collapsible_panel",
@@ -156,6 +161,7 @@ def build_settings_payload(
     streaming_mode: bool,
     summary: str,
     print_frequency_ms: Optional[int] = None,
+    lang: Optional[str] = None,
 ) -> str:
     """Build serialized JSON ``settings`` string for ``PATCH /cardkit/v1/cards/:id/settings``.
 
@@ -164,7 +170,7 @@ def build_settings_payload(
     """
     clean_summary = _clean_summary_text(summary)
     if not clean_summary:
-        clean_summary = "正在生成回复…" if streaming_mode else "已完成回复"
+        clean_summary = t("stream_summary_generating", lang) if streaming_mode else t("stream_summary_completed", lang)
     cfg: dict[str, Any] = {
         "width_mode": "fill",
         "streaming_mode": bool(streaming_mode),
@@ -234,6 +240,7 @@ def build_cron_card(
     *,
     status: str = "info",
     timestamp: Optional[str] = None,
+    lang: Optional[str] = None,
 ) -> dict[str, Any]:
     """Build a Cron / standalone delivery Schema 2.0 card."""
     normalized = str(status or "info").lower()
@@ -247,9 +254,9 @@ def build_cron_card(
     ts = timestamp or datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     return build_static_card(
         body_markdown,
-        title=title or "Hermes 定时任务报告",
+        title=title or t("cron_default_title", lang),
         template=template,
-        footer_note=f"投递时间：{ts}",
+        footer_note=t("cron_delivered_at", lang, ts=ts),
         summary=body_markdown[:60] if body_markdown else title,
     )
 
@@ -261,13 +268,14 @@ def build_approval_card(
     session_key: str,
     request_id: Optional[str] = None,
     actions: Optional[list[tuple[str, str, str]]] = None,
+    lang: Optional[str] = None,
 ) -> dict[str, Any]:
     """Build an interactive static Card JSON 2.0 approval prompt."""
     default_buttons = [
-        ("once", "允许一次", "primary"),
-        ("session", "本会话允许", "default"),
-        ("always", "始终允许", "default"),
-        ("deny", "拒绝", "danger"),
+        ("once", get_approval_choice_label("once", lang), "primary"),
+        ("session", get_approval_choice_label("session", lang), "default"),
+        ("always", get_approval_choice_label("always", lang), "default"),
+        ("deny", get_approval_choice_label("deny", lang), "danger"),
     ]
     btn_specs = default_buttons
     if actions:
@@ -281,9 +289,9 @@ def build_approval_card(
         if parsed:
             btn_specs = parsed
 
-    md_lines = [f"**待执行命令：**\n```bash\n{command or '(unknown)'}\n```"]
+    md_lines = [f"{t('approval_command_label', lang)}\n```bash\n{command or t('approval_command_unknown', lang)}\n```"]
     if description:
-        md_lines.append(f"**说明：** {description}")
+        md_lines.append(f"{t('approval_description_label', lang)} {description}")
 
     columns: list[dict[str, Any]] = []
     for idx, (choice, label, btn_type) in enumerate(btn_specs):
@@ -313,7 +321,7 @@ def build_approval_card(
         "schema": "2.0",
         "config": {"width_mode": "fill", "update_multi": True},
         "header": {
-            "title": {"tag": "plain_text", "content": "⚠️ 高危命令执行审批"},
+            "title": {"tag": "plain_text", "content": t("approval_card_title", lang)},
             "template": "orange",
         },
         "body": {
@@ -342,20 +350,21 @@ def build_approval_resolved_card(
     *,
     approved: bool = True,
     timestamp: Optional[str] = None,
+    lang: Optional[str] = None,
 ) -> dict[str, Any]:
     """Build buttonless terminal Card 2.0 returned synchronously inside callback response."""
     ts = timestamp or datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     icon = "✅" if approved else "🚫"
     template = "green" if approved else "red"
     content = (
-        f"**决定：** {icon} {decision_label}\n"
-        f"**审批人：** `{actor_id or 'unknown'}`\n"
-        f"**时间：** {ts}\n\n"
-        f"```bash\n{command or '(command)'}\n```"
+        f"{t('approval_decision_label', lang)} {icon} {decision_label}\n"
+        f"{t('approval_approver_label', lang)} `{actor_id or 'unknown'}`\n"
+        f"{t('approval_time_label', lang)} {ts}\n\n"
+        f"```bash\n{command or t('approval_command_placeholder', lang)}\n```"
     )
     return build_static_card(
         content,
-        title=f"{icon} 审批已结算：{decision_label}",
+        title=t("approval_resolved_title", lang, icon=icon, decision=decision_label),
         template=template,
         summary=f"{decision_label}: {command[:40]}",
         prepare_markdown=False,
@@ -368,6 +377,7 @@ def build_clarify_card(
     choices: Optional[list[Any]] = None,
     *,
     multi_select: bool = False,
+    lang: Optional[str] = None,
 ) -> dict[str, Any]:
     """Build single-choice button card OR multi-choice top-level Card 2.0 form card."""
     normalized_choices: list[tuple[str, str]] = []
@@ -385,7 +395,7 @@ def build_clarify_card(
         {
             "tag": "markdown",
             "element_id": validate_element_id("clr_question"),
-            "content": prepare_card_markdown(question or "请确认："),
+            "content": prepare_card_markdown(question or t("clarify_default_question", lang)),
         }
     ]
 
@@ -405,14 +415,14 @@ def build_clarify_card(
                         "tag": "multi_select_static",
                         "element_id": validate_element_id("clr_multi"),
                         "name": "clarify_choices",
-                        "placeholder": {"tag": "plain_text", "content": "请选择一项或多项"},
+                        "placeholder": {"tag": "plain_text", "content": t("clarify_multi_placeholder", lang)},
                         "options": options,
                     },
                     {
                         "tag": "input",
                         "element_id": validate_element_id("clr_custom_in"),
                         "name": "clarify_custom_text",
-                        "placeholder": {"tag": "plain_text", "content": "其他补充说明（可选）"},
+                        "placeholder": {"tag": "plain_text", "content": t("clarify_custom_input_placeholder", lang)},
                     },
                     {
                         "tag": "button",
@@ -420,7 +430,7 @@ def build_clarify_card(
                         "name": "clarify_submit",
                         "form_action_type": "submit",
                         "action_type": "form_submit",
-                        "text": {"tag": "plain_text", "content": "提交选择"},
+                        "text": {"tag": "plain_text", "content": t("clarify_submit_button", lang)},
                         "type": "primary",
                         "value": {
                             "hermes_route": "clarify",
@@ -453,7 +463,7 @@ def build_clarify_card(
             {
                 "tag": "button",
                 "element_id": validate_element_id("clr_custom_btn"),
-                "text": {"tag": "plain_text", "content": "其他（自定义回复）"},
+                "text": {"tag": "plain_text", "content": t("clarify_custom_button", lang)},
                 "type": "default",
                 "value": {
                     "hermes_route": "clarify",
@@ -467,7 +477,7 @@ def build_clarify_card(
         "schema": "2.0",
         "config": {"width_mode": "fill", "update_multi": True},
         "header": {
-            "title": {"tag": "plain_text", "content": "❓ 请确认 / 补充信息"},
+            "title": {"tag": "plain_text", "content": t("clarify_card_title", lang)},
             "template": "blue",
         },
         "body": {"elements": elements},
@@ -475,27 +485,33 @@ def build_clarify_card(
     return sanitize_card_schema2(card)
 
 
-def build_clarify_resolved_card(question: str, answer_text: str, actor_id: str) -> dict[str, Any]:
+def build_clarify_resolved_card(
+    question: str,
+    answer_text: str,
+    actor_id: str,
+    *,
+    lang: Optional[str] = None,
+) -> dict[str, Any]:
     content = (
-        f"**问题：** {question}\n\n"
-        f"**已选回答：** {answer_text}\n"
-        f"**操作人：** `{actor_id or 'unknown'}`"
+        f"{t('clarify_question_label', lang)} {question}\n\n"
+        f"{t('clarify_answer_label', lang)} {answer_text}\n"
+        f"{t('actor_label', lang)} `{actor_id or 'unknown'}`"
     )
     return build_static_card(
         content,
-        title="✅ 已收到确认结果",
+        title=t("clarify_resolved_title", lang),
         template="green",
-        summary=f"已回复: {answer_text[:40]}",
+        summary=t("clarify_resolved_summary", lang, answer=answer_text[:40]),
         prepare_markdown=False,
     )
 
 
-def build_clarify_retired_card(notice: str) -> dict[str, Any]:
+def build_clarify_retired_card(notice: str, *, lang: Optional[str] = None) -> dict[str, Any]:
     return build_static_card(
-        notice or "该交互卡片已失效或已被处理。",
-        title="ℹ️ 提示已结束",
+        notice or t("clarify_retired_default_notice", lang),
+        title=t("clarify_retired_title", lang),
         template="grey",
-        summary=(notice or "已结束")[:60],
+        summary=(notice or t("clarify_retired_summary", lang))[:60],
         prepare_markdown=False,
     )
 
@@ -515,6 +531,7 @@ def build_model_picker_card(
     selected_provider: Optional[str] = None,
     page: int = 0,
     page_size: int = 8,
+    lang: Optional[str] = None,
 ) -> dict[str, Any]:
     """Build paginated Card 2.0 model picker card."""
     active_provider = selected_provider or current_provider
@@ -542,7 +559,15 @@ def build_model_picker_card(
         {
             "tag": "markdown",
             "element_id": validate_element_id("mp_header_info"),
-            "content": f"当前模型：`{current_provider}/{current_model}`\n浏览 Provider：`{active_provider}`（第 {clamped_page + 1}/{total_pages} 页）",
+            "content": t(
+                "model_picker_info",
+                lang,
+                current_provider=current_provider,
+                current_model=current_model,
+                active_provider=active_provider,
+                page=clamped_page + 1,
+                total_pages=total_pages,
+            ),
         }
     ]
 
@@ -614,7 +639,7 @@ def build_model_picker_card(
                         {
                             "tag": "button",
                             "element_id": validate_element_id("mp_prev"),
-                            "text": {"tag": "plain_text", "content": "上一页"},
+                            "text": {"tag": "plain_text", "content": t("picker_prev_page", lang)},
                             "type": "default",
                             "value": {
                                 "hermes_route": "picker",
@@ -636,7 +661,7 @@ def build_model_picker_card(
                         {
                             "tag": "button",
                             "element_id": validate_element_id("mp_next"),
-                            "text": {"tag": "plain_text", "content": "下一页"},
+                            "text": {"tag": "plain_text", "content": t("picker_next_page", lang)},
                             "type": "default",
                             "value": {
                                 "hermes_route": "picker",
@@ -662,7 +687,7 @@ def build_model_picker_card(
         "schema": "2.0",
         "config": {"width_mode": "fill", "update_multi": True},
         "header": {
-            "title": {"tag": "plain_text", "content": "🎛️ 选择模型"},
+            "title": {"tag": "plain_text", "content": t("model_picker_card_title", lang)},
             "template": "indigo",
         },
         "body": {"elements": elements},
@@ -677,6 +702,7 @@ def build_choice_picker_card(
     choices: list[dict[str, Any]],
     page: int = 0,
     page_size: int = 8,
+    lang: Optional[str] = None,
 ) -> dict[str, Any]:
     items = list(choices or ())
     total_pages = max(1, (len(items) + page_size - 1) // page_size)
@@ -687,7 +713,9 @@ def build_choice_picker_card(
         {
             "tag": "markdown",
             "element_id": validate_element_id("cp_info"),
-            "content": f"{title}\n第 {clamped_page + 1}/{total_pages} 页" if total_pages > 1 else title,
+            "content": t("picker_page_info", lang, title=title, page=clamped_page + 1, total_pages=total_pages)
+            if total_pages > 1
+            else title,
         }
     ]
     for idx, item in enumerate(page_items):
@@ -721,7 +749,7 @@ def build_choice_picker_card(
                         {
                             "tag": "button",
                             "element_id": validate_element_id("cp_prev"),
-                            "text": {"tag": "plain_text", "content": "上一页"},
+                            "text": {"tag": "plain_text", "content": t("picker_prev_page", lang)},
                             "type": "default",
                             "value": {
                                 "hermes_route": "picker",
@@ -742,7 +770,7 @@ def build_choice_picker_card(
                         {
                             "tag": "button",
                             "element_id": validate_element_id("cp_next"),
-                            "text": {"tag": "plain_text", "content": "下一页"},
+                            "text": {"tag": "plain_text", "content": t("picker_next_page", lang)},
                             "type": "default",
                             "value": {
                                 "hermes_route": "picker",
@@ -767,7 +795,7 @@ def build_choice_picker_card(
         "schema": "2.0",
         "config": {"width_mode": "fill", "update_multi": True},
         "header": {
-            "title": {"tag": "plain_text", "content": title[:60] or "请选择"},
+            "title": {"tag": "plain_text", "content": title[:60] or t("picker_default_title", lang)},
             "template": "indigo",
         },
         "body": {"elements": elements},
@@ -775,11 +803,17 @@ def build_choice_picker_card(
     return sanitize_card_schema2(card)
 
 
-def build_picker_resolved_card(title: str, chosen_label: str, actor_id: str) -> dict[str, Any]:
+def build_picker_resolved_card(
+    title: str,
+    chosen_label: str,
+    actor_id: str,
+    *,
+    lang: Optional[str] = None,
+) -> dict[str, Any]:
     return build_static_card(
-        f"**选项：** {chosen_label}\n**操作人：** `{actor_id or 'unknown'}`",
-        title=f"✅ {title or '选择完成'}",
+        f"{t('picker_option_label', lang)} {chosen_label}\n{t('actor_label', lang)} `{actor_id or 'unknown'}`",
+        title=f"✅ {title or t('picker_resolved_default_title', lang)}",
         template="green",
-        summary=f"已选择: {chosen_label[:40]}",
+        summary=t("picker_selected_summary", lang, label=chosen_label[:40]),
         prepare_markdown=False,
     )

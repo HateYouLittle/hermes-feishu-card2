@@ -121,7 +121,7 @@ class TestInteractiveCardsPhase3(unittest.IsolatedAsyncioTestCase):
             mock_resolve.assert_called_once()
             self.assertIsNotNone(resp.card)
             self.assertEqual(resp.card.type, "raw")
-            self.assertIn("允许一次", resp.card.data["header"]["title"]["content"])
+            self.assertIn("Allow Once", resp.card.data["header"]["title"]["content"])
             # Terminal card must have no interactive buttons
             raw_str = json.dumps(resp.card.data, ensure_ascii=False)
             self.assertNotIn('"tag": "button"', raw_str)
@@ -217,7 +217,7 @@ class TestInteractiveCardsPhase3(unittest.IsolatedAsyncioTestCase):
                 )
             )
             self.assertIsNotNone(page_resp.card)
-            self.assertIn("第 2/2 页", page_resp.card.data["body"]["elements"][0]["content"])
+            self.assertIn("Page 2/2", page_resp.card.data["body"]["elements"][0]["content"])
 
     async def test_custom_card_form_value_dispatched_non_slash_with_open_message_id(self) -> None:
         adapter, _tr = self._build_adapter()

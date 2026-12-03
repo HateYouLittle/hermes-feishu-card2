@@ -27,15 +27,10 @@ from .card_builder import (
     build_model_picker_card,
     build_picker_resolved_card,
 )
+from .config import DEFAULT_LANGUAGE
+from .i18n import get_approval_choice_label, t
 
 logger = logging.getLogger(__name__)
-
-_CHOICE_LABELS = {
-    "once": "允许一次",
-    "session": "本会话允许",
-    "always": "始终允许",
-    "deny": "拒绝",
-}
 
 
 @dataclass(frozen=True)
@@ -138,21 +133,21 @@ def build_callback_response(
     return resp
 
 
-def format_custom_card_inbound_text(ctx: CardCallbackContext) -> str:
+def format_custom_card_inbound_text(ctx: CardCallbackContext, *, lang: Optional[str] = None) -> str:
     """Format custom button clicks and ``form_value`` into neutral non-slash MessageEvent text."""
     parts: list[str] = []
     if ctx.action_value:
         clean_val = json.dumps(ctx.action_value, ensure_ascii=False)
-        parts.append(f"操作数据: {clean_val}")
+        parts.append(t("card_action_data", lang, val=clean_val))
     if ctx.option is not None:
-        parts.append(f"选项: {ctx.option}")
+        parts.append(t("card_action_option", lang, val=ctx.option))
     if ctx.form_value:
         form_str = json.dumps(ctx.form_value, ensure_ascii=False)
-        parts.append(f"表单内容: {form_str}")
+        parts.append(t("card_action_form", lang, val=form_str))
     if not parts and ctx.action_name:
-        parts.append(f"操作: {ctx.action_name}")
-    body = "；".join(parts) if parts else "用户点击了卡片交互组件"
-    text = f"[卡片交互] {body}"
+        parts.append(t("card_action_name", lang, val=ctx.action_name))
+    body = t("card_action_sep", lang).join(parts) if parts else t("card_action_default_body", lang)
+    text = t("card_action_prefix", lang, body=body)
     # Never begin synthetic card text with `/` so custom cards cannot trigger slash commands.
     return text.lstrip("/").strip()
 
@@ -165,6 +160,11 @@ class CardActionRouter:
         self._pickers: dict[str, ActivePickerState] = {}
         self._clarify_messages: dict[str, tuple[str, str]] = {}  # clarify_id -> (message_id, question)
         self._approvals: dict[str, str] = {}  # request_id/session_key -> command summary
+
+    @property
+    def _language(self) -> str:
+        settings = getattr(self._adapter, "behavior_settings", None)
+        return getattr(settings, "language", DEFAULT_LANGUAGE)
 
     def remember_approval(self, *, request_id: Optional[str], session_key: str, command: str) -> None:
         key = request_id or session_key
@@ -219,6 +219,7 @@ class CardActionRouter:
         return self._handle_custom_or_form(ctx)
 
     def _handle_approval(self, ctx: CardCallbackContext) -> Any:
+        lang = self._language
         request_id = ctx.action_value.get("request_id")
         session_key = str(ctx.action_value.get("session_key") or "")
         choice = str(ctx.action_value.get("choice") or "deny")
@@ -235,7 +236,7 @@ class CardActionRouter:
         )
         if refusal:
             return build_callback_response(
-                toast_text=refusal_text(ctx.clicker_id or "用户") if "owner" in refusal.lower() else refusal,
+                toast_text=refusal_text(ctx.clicker_id or t("actor_default_user", lang)) if "owner" in refusal.lower() else refusal,
                 toast_type="warning",
             )
 
@@ -248,25 +249,36 @@ class CardActionRouter:
             admitted=admitted,
         )
         command = self._approvals.pop(request_id or session_key, "") or str(ctx.action_value.get("command") or "")
-        decision_label = _CHOICE_LABELS.get(choice, choice)
+        decision_label = get_approval_choice_label(choice, lang)
         if resolved_count <= 0:
             card = build_approval_resolved_card(
                 command=command,
-                decision_label="已失效/已处理",
+                decision_label=t("approval_expired_label", lang),
                 actor_id=ctx.clicker_id,
                 approved=False,
+                lang=lang,
             )
-            return build_callback_response(card_dict=card, toast_text="该审批请求已过期或已被处理", toast_type="warning")
+            return build_callback_response(
+                card_dict=card,
+                toast_text=t("approval_expired_toast", lang),
+                toast_type="warning",
+            )
 
         card = build_approval_resolved_card(
             command=command,
             decision_label=decision_label,
             actor_id=ctx.clicker_id,
             approved=(choice != "deny"),
+            lang=lang,
         )
-        return build_callback_response(card_dict=card, toast_text=f"审批结果：{decision_label}", toast_type="success")
+        return build_callback_response(
+            card_dict=card,
+            toast_text=t("approval_result_toast", lang, decision=decision_label),
+            toast_type="success",
+        )
 
     def _handle_clarify(self, ctx: CardCallbackContext) -> Any:
+        lang = self._language
         clarify_id = str(ctx.action_value.get("clarify_id") or "")
         mode = str(ctx.action_value.get("mode") or "single")
         admin_ids = tuple(self._adapter.credentials.allowed_users)
@@ -283,9 +295,10 @@ class CardActionRouter:
 
         pending = get_pending(clarify_id)
         if pending is None:
+            expired_notice = t("clarify_expired_notice", lang)
             return build_callback_response(
-                card_dict=build_clarify_retired_card("该提问已过期或已完成作答"),
-                toast_text="该提问已过期或已完成作答",
+                card_dict=build_clarify_retired_card(expired_notice, lang=lang),
+                toast_text=expired_notice,
                 toast_type="warning",
             )
 
@@ -293,8 +306,13 @@ class CardActionRouter:
         if mode == "custom_text":
             mark_awaiting_text(clarify_id)
             return build_callback_response(
-                card_dict=build_clarify_resolved_card(question, "等待用户直接回复文本…", ctx.clicker_id),
-                toast_text="请直接发送文本消息回复此问题",
+                card_dict=build_clarify_resolved_card(
+                    question,
+                    t("clarify_awaiting_text", lang),
+                    ctx.clicker_id,
+                    lang=lang,
+                ),
+                toast_text=t("clarify_awaiting_text_toast", lang),
                 toast_type="info",
             )
 
@@ -311,31 +329,35 @@ class CardActionRouter:
                 items.append(custom)
             answer = ", ".join(items) if items else ""
             if not answer:
-                return build_callback_response(toast_text="请至少选择一项或输入自定义内容", toast_type="warning")
+                return build_callback_response(
+                    toast_text=t("clarify_empty_selection_toast", lang),
+                    toast_type="warning",
+                )
         else:
             answer = str(ctx.action_value.get("choice_label") or ctx.action_value.get("choice_value") or "").strip()
 
         resolved = resolve_gateway_clarify(clarify_id, answer)
         if not resolved:
             return build_callback_response(
-                card_dict=build_clarify_retired_card("该提问已被处理或取消"),
-                toast_text="该提问已失效",
+                card_dict=build_clarify_retired_card(t("clarify_cancelled_notice", lang), lang=lang),
+                toast_text=t("clarify_invalid_toast", lang),
                 toast_type="warning",
             )
         self._clarify_messages.pop(clarify_id, None)
         return build_callback_response(
-            card_dict=build_clarify_resolved_card(question, answer, ctx.clicker_id),
-            toast_text="已提交回答",
+            card_dict=build_clarify_resolved_card(question, answer, ctx.clicker_id, lang=lang),
+            toast_text=t("clarify_submitted_toast", lang),
             toast_type="success",
         )
 
     def _handle_picker(self, ctx: CardCallbackContext) -> Any:
+        lang = self._language
         picker_id = str(ctx.action_value.get("picker_id") or "")
         state = self._pickers.get(picker_id)
         if state is None:
             return build_callback_response(
-                card_dict=build_clarify_retired_card("选择器已过期，请重新触发命令"),
-                toast_text="选择器已过期",
+                card_dict=build_clarify_retired_card(t("picker_expired_notice", lang), lang=lang),
+                toast_text=t("picker_expired_toast", lang),
                 toast_type="warning",
             )
 
@@ -366,12 +388,13 @@ class CardActionRouter:
         self._schedule_picker_callback(state, chosen_value=chosen_value, chosen_provider=chosen_provider)
 
         return build_callback_response(
-            card_dict=build_picker_resolved_card(state.title, chosen_label, ctx.clicker_id),
-            toast_text=f"已选择：{chosen_label}",
+            card_dict=build_picker_resolved_card(state.title, chosen_label, ctx.clicker_id, lang=lang),
+            toast_text=t("picker_selected_toast", lang, label=chosen_label),
             toast_type="success",
         )
 
     def _render_picker_card(self, state: ActivePickerState) -> dict[str, Any]:
+        lang = self._language
         if state.kind == "model":
             return build_model_picker_card(
                 picker_id=state.picker_id,
@@ -380,18 +403,21 @@ class CardActionRouter:
                 current_provider=state.current_provider,
                 selected_provider=state.selected_provider or state.current_provider,
                 page=state.page,
+                lang=lang,
             )
         return build_choice_picker_card(
             picker_id=state.picker_id,
             title=state.title,
             choices=state.choices,
             page=state.page,
+            lang=lang,
         )
 
     def _schedule_picker_callback(self, state: ActivePickerState, *, chosen_value: str, chosen_provider: str) -> None:
         callback = state.on_selected
         if callback is None:
             return
+        lang = self._language
         loop: Optional[asyncio.AbstractEventLoop] = getattr(self._adapter, "_main_loop", None)
 
         async def _invoke() -> None:
@@ -405,7 +431,12 @@ class CardActionRouter:
                 else:
                     msg = res
                 if isinstance(msg, str) and msg.strip() and state.message_id and self._adapter.transport is not None:
-                    card = build_picker_resolved_card(state.title, msg.strip(), "系统确认")
+                    card = build_picker_resolved_card(
+                        state.title,
+                        msg.strip(),
+                        t("actor_system_confirmed", lang),
+                        lang=lang,
+                    )
                     await self._adapter.transport.patch_message(
                         state.message_id,
                         json.dumps(card, ensure_ascii=False),
@@ -424,10 +455,14 @@ class CardActionRouter:
                 asyncio.run_coroutine_threadsafe(_invoke(), loop)
 
     def _handle_custom_or_form(self, ctx: CardCallbackContext) -> Any:
-        text = format_custom_card_inbound_text(ctx)
+        lang = self._language
+        text = format_custom_card_inbound_text(ctx, lang=lang)
         chat_id = ctx.chat_id
         if not chat_id:
-            return build_callback_response(toast_text="缺少会话上下文，无法处理操作", toast_type="warning")
+            return build_callback_response(
+                toast_text=t("card_action_missing_context_toast", lang),
+                toast_type="warning",
+            )
 
         reply_anchor = ctx.open_message_id if ctx.open_message_id else None
         chat_type = "group" if chat_id.startswith("oc_") else "dm"
@@ -461,4 +496,4 @@ class CardActionRouter:
         else:
             self._adapter._last_custom_event = evt  # helpful hook in sync unit tests without running loop
 
-        return build_callback_response(toast_text="已提交", toast_type="success")
+        return build_callback_response(toast_text=t("card_action_submitted_toast", lang), toast_type="success")

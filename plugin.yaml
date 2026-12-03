@@ -71,3 +71,8 @@ config_schema:
     type: bool
     default: true
     label: "Require @mention in group chats"
+  language:
+    type: str
+    default: "en"
+    label: "Card & UI language"
+    description: "Language for user-facing cards, buttons, toasts, and setup prompts ('en' or 'zh'; defaults to 'en')"

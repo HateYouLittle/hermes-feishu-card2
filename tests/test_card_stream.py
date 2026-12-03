@@ -270,7 +270,7 @@ class TestCardStreamEngine(unittest.IsolatedAsyncioTestCase):
         inserted = json.loads(post_elements[0]["body"]["elements"])[0]
         raw_inserted = json.dumps(inserted, ensure_ascii=False)
         self.assertNotIn("思考中", raw_inserted)
-        self.assertEqual(inserted["header"]["title"]["content"], "工具执行过程")
+        self.assertEqual(inserted["header"]["title"]["content"], "Tool Execution")
         self.assertIn("hermes update --check", raw_inserted)
 
         puts = [c for c in tr.calls if c.get("uri") == "/open-apis/cardkit/v1/cards/:card_id/elements/:element_id/content"]
@@ -281,7 +281,7 @@ class TestCardStreamEngine(unittest.IsolatedAsyncioTestCase):
         put_elems = [c for c in tr.calls if c.get("uri") == "/open-apis/cardkit/v1/cards/:card_id/elements/:element_id"]
         self.assertEqual(len(put_elems), 1)
         upgraded = json.loads(put_elems[0]["body"]["element"])
-        self.assertEqual(upgraded["header"]["title"]["content"], "思考与工具执行过程")
+        self.assertEqual(upgraded["header"]["title"]["content"], "Thinking & Tool Execution")
 
     async def test_interim_progress_overlay_and_cursor_suppressed_until_prose(self) -> None:
         tr = FakeCardKitTransport()

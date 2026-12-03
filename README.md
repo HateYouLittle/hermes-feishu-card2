@@ -29,6 +29,20 @@ hermes gateway setup
 
 > Note: Disable the built-in `feishu` platform if you run `feishu_card2` with the same Feishu/Lark bot credentials to avoid duplicate WebSocket listeners.
 
+## Configuration: `language` Setting (English-First)
+
+User-facing cards, approval buttons, picker navigation, callback toasts, and `hermes gateway setup` prompts default to **English (`en`)**.
+
+To switch all user-facing copy to Simplified Chinese (`zh`), set:
+
+```bash
+hermes config set plugins.entries.feishu-card2.settings.language zh
+```
+
+Supported values:
+- `en` (default; locales such as `en-US` normalize to `en`)
+- `zh` (locales such as `zh-CN` / `zh_CN` normalize to `zh`; unrecognized values fall back to `en`)
+
 ## Security & Behavior Disclosure
 
 - **External network connections**: Establishes a background WebSocket long connection (`lark-oapi`) and persistent HTTPS REST connections (`httpx.AsyncClient`) to `open.feishu.cn` (or `open.larksuite.com`, or a user-configured HTTPS domain) for bot probing, CardKit v1 streaming, IM messaging, interactive callbacks, and inbound/outbound media transfers.
@@ -119,6 +133,7 @@ hermes config set plugins.entries.feishu-card2.settings.show_thinking true
 hermes config set plugins.entries.feishu-card2.settings.show_tool_timeline true
 hermes config set plugins.entries.feishu-card2.settings.throttle_ms 200
 hermes config set plugins.entries.feishu-card2.settings.require_mention_in_group true
+hermes config set plugins.entries.feishu-card2.settings.language zh   # 可选："en"（默认）或 "zh"（简体中文）
 ```
 
 > 若要在思考折叠区中实时接收模型推理增量，请确认宿主配置开启：

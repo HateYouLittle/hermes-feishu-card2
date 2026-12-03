@@ -15,6 +15,9 @@ import uuid
 from dataclasses import dataclass
 from typing import Any, Callable, Optional
 
+from .config import DEFAULT_LANGUAGE
+from .i18n import t
+
 logger = logging.getLogger(__name__)
 
 
@@ -104,6 +107,7 @@ class FeishuTransport:
         *,
         client: Any = None,
         http_client: Any = None,
+        language_getter: Optional[Callable[[], str]] = None,
     ) -> None:
         self.app_id = app_id
         self.app_secret = app_secret
@@ -112,6 +116,7 @@ class FeishuTransport:
         self._client = client
         self._http_client = http_client
         self._custom_http_client = http_client is not None
+        self._language_getter = language_getter
         self._tenant_token: str = ""
         self._token_expires_at: float = 0.0
         self._token_lock: Optional[asyncio.Lock] = None
@@ -453,7 +458,8 @@ class FeishuTransport:
                 resp = P2CardActionTriggerResponse({})
                 toast = CallBackToast()
                 toast.type = "warning"
-                toast.content = "操作处理超时或异常，请稍后重试"
+                lang = self._language_getter() if callable(self._language_getter) else DEFAULT_LANGUAGE
+                toast.content = t("callback_timeout_error", lang)
                 resp.toast = toast
                 return resp
 

@@ -29,6 +29,8 @@ ENV_ALLOW_ALL_USERS = "FEISHU_CARD2_ALLOW_ALL_USERS"
 ENV_GROUP_ALLOWED_CHATS = "FEISHU_CARD2_GROUP_ALLOWED_CHATS"
 
 DEFAULT_DOMAIN = "feishu"
+DEFAULT_LANGUAGE = "en"
+SUPPORTED_LANGUAGES = frozenset({"en", "zh"})
 DEFAULT_THROTTLE_MS = 200
 DEFAULT_THINKING_THROTTLE_MS = 1000
 MAX_CARD_BYTES = 28 * 1024
@@ -49,7 +51,7 @@ _TRUTHY = frozenset({"1", "true", "yes", "on"})
 _FALSY = frozenset({"0", "false", "no", "off"})
 
 PLATFORM_HINT = (
-    "You are on Feishu Card 2.0 (飞书). Full Markdown, collapsible panels, and tables are supported. "
+    "You are on Feishu / Lark Card 2.0. Full Markdown, collapsible panels, and tables are supported. "
     "Keep at most 5 Markdown tables per reply (extra tables will degrade to aligned code blocks), "
     "avoid overly deep nesting, and you may use MEDIA:/absolute/path/to/file for images/files."
 )
@@ -98,6 +100,20 @@ def parse_int(value: Any, default: int, *, min_value: int = 0, max_value: int = 
     return max(min_value, min(parsed, max_value))
 
 
+def normalize_language(value: Any) -> str:
+    """Normalize language setting to ``'en'`` or ``'zh'``, falling back to ``'en'``."""
+    if value is None or isinstance(value, bool):
+        return DEFAULT_LANGUAGE
+    token = str(value).strip().lower().replace("_", "-")
+    if not token:
+        return DEFAULT_LANGUAGE
+    if token == "zh" or token.startswith("zh-") or token in {"chinese", "cn"}:
+        return "zh"
+    if token == "en" or token.startswith("en-") or token == "english":
+        return "en"
+    return DEFAULT_LANGUAGE
+
+
 def normalize_domain(value: Any) -> str:
     """Normalize domain to 'feishu', 'lark', or an explicit HTTPS base URL."""
     token = str(value or DEFAULT_DOMAIN).strip()
@@ -139,6 +155,7 @@ class FeishuCard2BehaviorSettings:
     show_tool_timeline: bool = True
     throttle_ms: int = DEFAULT_THROTTLE_MS
     require_mention_in_group: bool = True
+    language: str = DEFAULT_LANGUAGE
 
 
 def _extract_extra(config: Any) -> dict[str, Any]:
@@ -185,6 +202,7 @@ def resolve_behavior_settings(
         show_tool_timeline=parse_bool(reader("show_tool_timeline", True), True),
         throttle_ms=parse_int(reader("throttle_ms", DEFAULT_THROTTLE_MS), DEFAULT_THROTTLE_MS, min_value=50, max_value=2000),
         require_mention_in_group=parse_bool(reader("require_mention_in_group", True), True),
+        language=normalize_language(reader("language", DEFAULT_LANGUAGE)),
     )
 
 
