@@ -261,6 +261,40 @@ def build_cron_card(
     )
 
 
+def render_command_block(
+    command: str,
+    *,
+    lang: Optional[str] = None,
+    empty_placeholder: Optional[str] = None,
+) -> str:
+    """Render an untrusted command inside a breakout-proof fenced code block.
+
+    Why dynamic-length backtick fences inside Card JSON 2.0 ``markdown`` rather than
+    a separate ``plain_text`` element:
+    1. Feishu Card JSON 2.0 ``tag: "markdown"`` supports CommonMark variable-length
+       backtick fences (4+ backticks), matching ``card_budget.py``'s ``_FENCE_LINE_RE``
+       (`` `{3,} ``). Computing ``max(3, longest_backtick_run + 1)`` guarantees no
+       backtick sequence inside ``command`` can prematurely close the fence.
+    2. In Card JSON 2.0, ``plain_text`` is not a standalone top-level ``body.elements``
+       tag (it only lives inside ``div.text`` / ``header.title`` / ``button.text``), and
+       adding an extra ``div`` would increase element count toward the 180-element budget
+       and alter the 2-element ``[apr_body, apr_actions]`` approval card layout.
+    3. Prepending a visible multi-line notice whenever the normalized command contains
+       newlines prevents hidden trailing commands from blending into single-line previews.
+    """
+    placeholder = empty_placeholder if empty_placeholder is not None else t("approval_command_unknown", lang)
+    raw = command if command else placeholder
+    body = raw.replace("\r\n", "\n").replace("\r", "\n")
+    max_backticks = max((len(m.group(0)) for m in re.finditer(r"`+", body)), default=0)
+    fence = "`" * max(3, max_backticks + 1)
+    block = f"{fence}bash\n{body}\n{fence}"
+    if "\n" in body:
+        line_count = body.count("\n") + 1
+        notice = t("approval_multiline_notice", lang, count=line_count)
+        return f"{notice}\n{block}"
+    return block
+
+
 def build_approval_card(
     command: str,
     description: str = "",
@@ -289,7 +323,12 @@ def build_approval_card(
         if parsed:
             btn_specs = parsed
 
-    md_lines = [f"{t('approval_command_label', lang)}\n```bash\n{command or t('approval_command_unknown', lang)}\n```"]
+    cmd_block = render_command_block(
+        command,
+        lang=lang,
+        empty_placeholder=t("approval_command_unknown", lang),
+    )
+    md_lines = [f"{t('approval_command_label', lang)}\n{cmd_block}"]
     if description:
         md_lines.append(f"{t('approval_description_label', lang)} {description}")
 
@@ -356,11 +395,16 @@ def build_approval_resolved_card(
     ts = timestamp or datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     icon = "✅" if approved else "🚫"
     template = "green" if approved else "red"
+    cmd_block = render_command_block(
+        command,
+        lang=lang,
+        empty_placeholder=t("approval_command_placeholder", lang),
+    )
     content = (
         f"{t('approval_decision_label', lang)} {icon} {decision_label}\n"
         f"{t('approval_approver_label', lang)} `{actor_id or 'unknown'}`\n"
         f"{t('approval_time_label', lang)} {ts}\n\n"
-        f"```bash\n{command or t('approval_command_placeholder', lang)}\n```"
+        f"{cmd_block}"
     )
     return build_static_card(
         content,
