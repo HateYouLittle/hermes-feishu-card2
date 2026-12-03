@@ -59,7 +59,8 @@ def _resolve_platform_enum() -> Platform:
     except ValueError:
         pass
     # Unit tests may instantiate the adapter without calling register(ctx).
-    return Platform.FEISHU
+    # Platform.FEISHU was removed in Hermes v0.23.6+ when Feishu moved to a plugin.
+    return getattr(Platform, "FEISHU", Platform.LOCAL)
 
 
 def _is_valid_message_id(message_id: Optional[str]) -> bool:
