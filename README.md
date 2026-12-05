@@ -1,8 +1,24 @@
 # hermes-feishu-card2
 
+![Feishu Card 2.0 Banner](docs/media/banner.png)
+
 Independent third-party **Feishu / Lark Card JSON 2.0 & CardKit v1 streaming gateway platform plugin** for [Hermes Agent](https://github.com/NousResearch/hermes-agent) (Manifest v2, plugin ID `feishu-card2`, registered platform `feishu_card2`).
 
 This plugin uses only the public Hermes plugin APIs (`register_platform`, public `register_hook` events, `gateway.platforms._shared`, and `gateway.session_context`) with zero runtime overrides or patches to Hermes core.
+
+## Demo & Screenshots
+
+### CardKit v1 Typewriter Streaming & Collapsible Tool Timeline
+
+![CardKit v1 Streaming Demo](docs/media/demo-streaming.gif)
+
+| Expanded Tool Execution & Markdown Table | Command Execution Approval (Card JSON 2.0) |
+| --- | --- |
+| ![Tool Timeline & Table](docs/media/01-tool-timeline.png) | ![Approval Card](docs/media/02-approval-card.png) |
+
+| Approval Resolved -> Next Approval Flow | Interactive `/model` Picker & Confirmation |
+| --- | --- |
+| ![Approval Flow](docs/media/03-approval-flow.png) | ![Model Picker](docs/media/04-model-picker.png) ![Model Switched](docs/media/05-model-switched.png) |
 
 ## Why `feishu-card2` vs. the bundled `feishu-platform`
 
@@ -17,7 +33,7 @@ This plugin uses only the public Hermes plugin APIs (`register_platform`, public
 ## Quick Install & Setup
 
 ```bash
-# Install from the Hermes Plugin Catalog (once listed)
+# Install from the official Hermes Plugin Catalog
 hermes plugins install feishu-card2
 
 # Or install directly from GitHub
