@@ -30,6 +30,7 @@ from hermes_feishu_card2.card_stream import (  # noqa: E402
     ERR_STREAM_TIMEOUT_CLOSED,
     CardStreamSession,
     StreamState,
+    _strip_tool_progress_overlay,
 )
 from hermes_feishu_card2.transport import FeishuApiResult  # noqa: E402
 from hermes_feishu_card2.turn_registry import TurnContextRegistry, dispatch_lifecycle_hook, get_turn_registry  # noqa: E402
@@ -333,6 +334,53 @@ class TestCardStreamEngine(unittest.IsolatedAsyncioTestCase):
         await session.handle_frame("💻 Running date ■", finalize=False)
         self.assertEqual(session.state, StreamState.IDLE)
         self.assertEqual(tr.calls, [])
+
+    async def test_cron_and_misc_technical_emoji_progress_overlay_suppressed(self) -> None:
+        tr = FakeCardKitTransport()
+        session = CardStreamSession(
+            transport=tr,
+            chat_id="oc_cron_overlay",
+            throttle_ms=0,
+            thinking_throttle_ms=0,
+            qps_limit=1000.0,
+        )
+        await session.record_tool_start("cronjob_manage", {"action": "list"})
+        await session.record_tool_start("terminal", {"command": "rm -f ~/.hermes/scripts/oci.sh"})
+        mixed_overlay = (
+            "⏰ Scheduling list\n"
+            "⏰ Scheduling remove\n"
+            "💻 Running rm -f ~/.hermes/scripts/oci.sh\n"
+            "⌨️ Typing input\n"
+            "⏱️ Waiting 20s ■"
+        )
+        await session.handle_frame(mixed_overlay, finalize=False)
+        body_puts = [
+            c for c in tr.calls
+            if c.get("uri") == "/open-apis/cardkit/v1/cards/:card_id/elements/:element_id/content"
+            and c["paths"]["element_id"] == "md_body"
+        ]
+        self.assertEqual(body_puts, [])
+
+        # Trailing mixed overlay behind interim prose must be stripped without touching prose
+        await session.handle_frame(f"正在清理旧定时任务\n\n---\n{mixed_overlay}", finalize=False)
+        body_puts = [
+            c for c in tr.calls
+            if c.get("uri") == "/open-apis/cardkit/v1/cards/:card_id/elements/:element_id/content"
+            and c["paths"]["element_id"] == "md_body"
+        ]
+        self.assertEqual(body_puts[-1]["body"]["content"], "正在清理旧定时任务")
+
+        # Ordinary prose and Markdown bullets must NOT be stripped
+        for prose in ("- item", "• item", "1. item", "正常正文"):
+            self.assertEqual(_strip_tool_progress_overlay(prose), prose)
+
+        await session.handle_frame("扩容脚本和旧 cron 已清理完成。", finalize=True)
+        body_puts = [
+            c for c in tr.calls
+            if c.get("uri") == "/open-apis/cardkit/v1/cards/:card_id/elements/:element_id/content"
+            and c["paths"]["element_id"] == "md_body"
+        ]
+        self.assertEqual(body_puts[-1]["body"]["content"], "扩容脚本和旧 cron 已清理完成。")
 
     async def test_finalize_orders_body_before_settings_and_skips_unchanged_tools(self) -> None:
         tr = FakeCardKitTransport()

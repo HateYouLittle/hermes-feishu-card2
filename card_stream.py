@@ -60,7 +60,8 @@ _PRIMARY_ARG_KEYS = (
 
 _TRAILING_CURSORS = (" ▉", "▉", " ▍", "▍", " ▌", "▌", " ■", "■", " █", "█")
 _TOOL_PROGRESS_LINE_RE = re.compile(
-    r"^(?:[\U0001F300-\U0001FAFF\u2600-\u27BF]|✅|⏳|🔍|💻|📚|🛠️|⚙️|🔧|✍️|🗑️|📁|🔎|🌐|📄|📦|🚀|⚡)\uFE0F?\s+\S+"
+    r"^(?:[\U0001F100-\U0001FAFF\u2300-\u23FF\u2600-\u27BF])"
+    r"\uFE0F?(?:\u200D[\U0001F100-\U0001FAFF\u2300-\u23FF\u2600-\u27BF]\uFE0F?)*\s+\S+"
 )
 
 
