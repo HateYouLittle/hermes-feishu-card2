@@ -23,7 +23,7 @@ This plugin uses only the public Hermes plugin APIs (`register_platform`, public
 ## Why `feishu-card2` vs. the bundled `feishu-platform`
 
 - **CardKit v1 native typewriter streaming**: Uses `POST /open-apis/cardkit/v1/cards`, `PUT .../content`, and `PATCH .../settings` over a persistent keep-alive `httpx.AsyncClient` to stream Markdown segments smoothly and write a non-empty `config.summary.content` on close.
-- **On-demand collapsible thinking & tool timeline**: Creates the collapsible thinking/tool panel dynamically only when reasoning deltas (`on_stream_delta`) or tool calls (`pre_tool_call` / `post_tool_call`) actually occur, isolated per turn via `gateway.session_context.get_session_env` and `surface`.
+- **On-demand collapsible thinking & tool timeline**: Creates the collapsible thinking/tool panel dynamically only when reasoning deltas (`on_stream_delta`, accepting `kind="reasoning"` and `delta_type="reasoning"`) or tool calls (`pre_tool_call` / `post_tool_call`) actually occur, isolated per turn via `gateway.session_context.get_session_env` and `surface`. Separates thinking & tools with `<hr>`, uses silent `PATCH` element updates on non-prefix rewrites to eliminate typewriter replay jitter, supports configurable truncation/rolling counts, merges thinking-only turns into one card, preserves single-card continuity across command approvals, and auto-collapses the panel cleanly once streaming finishes.
 - **Card JSON 2.0 budget guard & Markdown-aware rollover**:
   - Enforces `config.width_mode: "fill"` (prevents `230099` caused by legacy `wide_screen_mode`).
   - Converts table #6+ to aligned code blocks to respect Feishu's 5-table card limit (`11310`).
@@ -59,6 +59,29 @@ Supported values:
 - `en` (default; locales such as `en-US` normalize to `en`)
 - `zh` (locales such as `zh-CN` / `zh_CN` normalize to `zh`; unrecognized values fall back to `en`)
 
+## Configuration: Thinking & Tool Panel
+
+Customize how much thinking text and tool execution detail are displayed inside the collapsible panel (values apply immediately on new turns without restarting):
+
+| Setting | Default | Description |
+| --- | --- | --- |
+| `tool_preview_chars` | `80` | Max characters per tool preview line (`0` = no per-line limit) |
+| `tool_preview_max_params` | `2` | Fallback args shown when no primary key matches (`0` = show all) |
+| `tool_timeline_max_entries` | `0` | Max recent tool calls shown; older calls fold into one top summary line (`0` = all within budget) |
+| `thinking_max_chars` | `0` | Max characters of reasoning kept in a steady tail window (`0` = no char cap) |
+
+```bash
+hermes config set plugins.entries.feishu-card2.settings.tool_preview_chars 80
+hermes config set plugins.entries.feishu-card2.settings.tool_preview_max_params 2
+hermes config set plugins.entries.feishu-card2.settings.tool_timeline_max_entries 0
+hermes config set plugins.entries.feishu-card2.settings.thinking_max_chars 0
+```
+
+> Notes:
+> - A combined **12 KB UTF-8 panel budget** always guards against Feishu's 30 KB card limit: when exceeded, oldest tool entries fold into a single top summary line (`… N earlier calls hidden`), and a single oversized entry is clipped last.
+> - To stream model reasoning deltas into the thinking panel, also enable:
+>   `hermes config set plugins.stream_reasoning_deltas true`
+
 ## Security & Behavior Disclosure
 
 - **External network connections**: Establishes a background WebSocket long connection (`lark-oapi`) and persistent HTTPS REST connections (`httpx.AsyncClient`) to `open.feishu.cn` (or `open.larksuite.com`, or a user-configured HTTPS domain) for bot probing, CardKit v1 streaming, IM messaging, interactive callbacks, and inbound/outbound media transfers.
@@ -79,7 +102,7 @@ Supported values:
 ## 核心特性
 
 - **CardKit v1 原生流式打字机卡片**：基于 `POST /open-apis/cardkit/v1/cards` + `PUT .../content` + `PATCH .../settings`，按节流窗口刷新全量分段正文，自动删除占位节点，关闭流式时保证写入 `summary.content`（防 `99992402`）。
-- **按需思考与工具折叠面板**：默认不渲染空 `thinking_panel`，仅当实际收到 `on_stream_delta(delta_type="reasoning")` 或 `pre_tool_call` / `post_tool_call` 时动态 `POST .../elements` 插入折叠面板，并通过 `gateway.session_context.get_session_env` + `surface` 严格隔离跨平台串台。
+- **按需思考与工具折叠面板**：默认不渲染空 `thinking_panel`，仅当实际收到 `on_stream_delta(kind="reasoning")` 或 `pre_tool_call` / `post_tool_call` 时动态 `POST .../elements` 插入折叠面板，并通过 `gateway.session_context.get_session_env` + `surface` 严格隔离跨平台串台。思考与工具区块自动以 `<hr>` 分割；非前缀改写走静默 `PATCH` 避免卡片重绘跳动；支持可配置长度/条数与 12 KB 组合字节预算保护；纯思考短回复合并单卡、命令审批前后不断卡，关流后自动收起折叠面板。
 - **Card JSON 2.0 预算保护与自动拆卡**：
   - 统一使用 `config.width_mode: "fill"`（杜绝 `wide_screen_mode` 引发 `230099`）。
   - 表格数超过 5 张自动降级第 6 张及以后为对齐代码块（防 `11310`）。
@@ -150,6 +173,10 @@ hermes config set plugins.entries.feishu-card2.settings.show_tool_timeline true
 hermes config set plugins.entries.feishu-card2.settings.throttle_ms 200
 hermes config set plugins.entries.feishu-card2.settings.require_mention_in_group true
 hermes config set plugins.entries.feishu-card2.settings.language zh   # 可选："en"（默认）或 "zh"（简体中文）
+hermes config set plugins.entries.feishu-card2.settings.tool_preview_chars 80       # 每条工具预览最大字符数（0 = 不限）
+hermes config set plugins.entries.feishu-card2.settings.tool_preview_max_params 2   # 无主参数时最多展示几个参数（0 = 全部）
+hermes config set plugins.entries.feishu-card2.settings.tool_timeline_max_entries 0 # 面板最多保留最新几次工具调用（0 = 不限条数，受 12 KB 预算兜底）
+hermes config set plugins.entries.feishu-card2.settings.thinking_max_chars 0        # 思考文本保留最大字符数（0 = 不按字数截断，受 12 KB 预算兜底）
 ```
 
 > 若要在思考折叠区中实时接收模型推理增量，请确认宿主配置开启：

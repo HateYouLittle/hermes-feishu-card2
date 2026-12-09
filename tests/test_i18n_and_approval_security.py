@@ -158,6 +158,8 @@ class TestI18nAndLanguageSettings(unittest.IsolatedAsyncioTestCase):
         self.assertIn("language:", text)
         self.assertIn('default: "en"', text)
         self.assertIn("type: str", text)
+        for key in ("tool_preview_chars:", "tool_preview_max_params:", "tool_timeline_max_entries:", "thinking_max_chars:"):
+            self.assertIn(key, text)
 
     def test_normalize_language_and_behavior_settings(self) -> None:
         self.assertEqual(normalize_language(None), "en")
@@ -177,6 +179,36 @@ class TestI18nAndLanguageSettings(unittest.IsolatedAsyncioTestCase):
 
         default_settings = resolve_behavior_settings()
         self.assertEqual(default_settings.language, "en")
+        self.assertEqual(default_settings.tool_preview_chars, 80)
+        self.assertEqual(default_settings.tool_preview_max_params, 2)
+        self.assertEqual(default_settings.tool_timeline_max_entries, 0)
+        self.assertEqual(default_settings.thinking_max_chars, 0)
+
+        custom_panel = resolve_behavior_settings(
+            lambda k, d=None: {
+                "tool_preview_chars": 0,
+                "tool_preview_max_params": 6,
+                "tool_timeline_max_entries": 5,
+                "thinking_max_chars": 1500,
+            }.get(k, d)
+        )
+        self.assertEqual(custom_panel.tool_preview_chars, 0)
+        self.assertEqual(custom_panel.tool_preview_max_params, 6)
+        self.assertEqual(custom_panel.tool_timeline_max_entries, 5)
+        self.assertEqual(custom_panel.thinking_max_chars, 1500)
+
+        invalid_panel = resolve_behavior_settings(
+            lambda k, d=None: {
+                "tool_preview_chars": -5,
+                "tool_preview_max_params": "bad",
+                "tool_timeline_max_entries": 9999,
+                "thinking_max_chars": 999_999,
+            }.get(k, d)
+        )
+        self.assertEqual(invalid_panel.tool_preview_chars, 0)
+        self.assertEqual(invalid_panel.tool_preview_max_params, 2)
+        self.assertEqual(invalid_panel.tool_timeline_max_entries, 500)
+        self.assertEqual(invalid_panel.thinking_max_chars, 50_000)
 
         zh_settings = resolve_behavior_settings(lambda k, d=None: "zh_CN" if k == "language" else d)
         self.assertEqual(zh_settings.language, "zh")

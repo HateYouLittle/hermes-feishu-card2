@@ -33,6 +33,11 @@ DEFAULT_LANGUAGE = "en"
 SUPPORTED_LANGUAGES = frozenset({"en", "zh"})
 DEFAULT_THROTTLE_MS = 200
 DEFAULT_THINKING_THROTTLE_MS = 1000
+DEFAULT_TOOL_PREVIEW_CHARS = 80
+DEFAULT_TOOL_PREVIEW_MAX_PARAMS = 2
+DEFAULT_TOOL_TIMELINE_MAX_ENTRIES = 0
+DEFAULT_THINKING_MAX_CHARS = 0
+DEFAULT_PANEL_MAX_BYTES = 12 * 1024
 MAX_CARD_BYTES = 28 * 1024
 MAX_CARD_ELEMENTS = 180
 MAX_CARD_TABLES = 5
@@ -156,6 +161,10 @@ class FeishuCard2BehaviorSettings:
     throttle_ms: int = DEFAULT_THROTTLE_MS
     require_mention_in_group: bool = True
     language: str = DEFAULT_LANGUAGE
+    tool_preview_chars: int = DEFAULT_TOOL_PREVIEW_CHARS
+    tool_preview_max_params: int = DEFAULT_TOOL_PREVIEW_MAX_PARAMS
+    tool_timeline_max_entries: int = DEFAULT_TOOL_TIMELINE_MAX_ENTRIES
+    thinking_max_chars: int = DEFAULT_THINKING_MAX_CHARS
 
 
 def _extract_extra(config: Any) -> dict[str, Any]:
@@ -203,6 +212,30 @@ def resolve_behavior_settings(
         throttle_ms=parse_int(reader("throttle_ms", DEFAULT_THROTTLE_MS), DEFAULT_THROTTLE_MS, min_value=50, max_value=2000),
         require_mention_in_group=parse_bool(reader("require_mention_in_group", True), True),
         language=normalize_language(reader("language", DEFAULT_LANGUAGE)),
+        tool_preview_chars=parse_int(
+            reader("tool_preview_chars", DEFAULT_TOOL_PREVIEW_CHARS),
+            DEFAULT_TOOL_PREVIEW_CHARS,
+            min_value=0,
+            max_value=20_000,
+        ),
+        tool_preview_max_params=parse_int(
+            reader("tool_preview_max_params", DEFAULT_TOOL_PREVIEW_MAX_PARAMS),
+            DEFAULT_TOOL_PREVIEW_MAX_PARAMS,
+            min_value=0,
+            max_value=50,
+        ),
+        tool_timeline_max_entries=parse_int(
+            reader("tool_timeline_max_entries", DEFAULT_TOOL_TIMELINE_MAX_ENTRIES),
+            DEFAULT_TOOL_TIMELINE_MAX_ENTRIES,
+            min_value=0,
+            max_value=500,
+        ),
+        thinking_max_chars=parse_int(
+            reader("thinking_max_chars", DEFAULT_THINKING_MAX_CHARS),
+            DEFAULT_THINKING_MAX_CHARS,
+            min_value=0,
+            max_value=50_000,
+        ),
     )
 
 

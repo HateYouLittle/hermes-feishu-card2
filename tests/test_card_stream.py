@@ -30,6 +30,8 @@ from hermes_feishu_card2.card_stream import (  # noqa: E402
     ERR_STREAM_TIMEOUT_CLOSED,
     CardStreamSession,
     StreamState,
+    _apply_thinking_cap,
+    _format_tool_preview,
     _strip_tool_progress_overlay,
 )
 from hermes_feishu_card2.transport import FeishuApiResult  # noqa: E402
@@ -274,12 +276,27 @@ class TestCardStreamEngine(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(inserted["header"]["title"]["content"], "Tool Execution")
         self.assertIn("hermes update --check", raw_inserted)
 
-        puts = [c for c in tr.calls if c.get("uri") == "/open-apis/cardkit/v1/cards/:card_id/elements/:element_id/content"]
-        self.assertTrue(any(p["paths"]["element_id"] == "tools_md" and "✅" in p["body"]["content"] and "hermes update --check" in p["body"]["content"] for p in puts))
+        patches = [
+            c for c in tr.calls
+            if c.get("method") == "PATCH"
+            and c.get("uri") == "/open-apis/cardkit/v1/cards/:card_id/elements/:element_id"
+            and c["paths"]["element_id"] == "tools_md"
+        ]
+        self.assertTrue(
+            any(
+                "✅" in json.loads(p["body"]["partial_element"]).get("content", "")
+                and "hermes update --check" in json.loads(p["body"]["partial_element"]).get("content", "")
+                for p in patches
+            )
+        )
 
         # Reasoning arriving after tools upgrades the panel via PUT .../elements/thinking_panel
         await session.append_thinking_delta("Need to verify installed version.")
-        put_elems = [c for c in tr.calls if c.get("uri") == "/open-apis/cardkit/v1/cards/:card_id/elements/:element_id"]
+        put_elems = [
+            c for c in tr.calls
+            if c.get("method") == "PUT"
+            and c.get("uri") == "/open-apis/cardkit/v1/cards/:card_id/elements/:element_id"
+        ]
         self.assertEqual(len(put_elems), 1)
         upgraded = json.loads(put_elems[0]["body"]["element"])
         self.assertEqual(upgraded["header"]["title"]["content"], "Thinking & Tool Execution")
@@ -529,6 +546,665 @@ class TestTurnIsolationAndAdapterStreaming(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(get_turn_registry().get_by_route("oc_g99", "om_root_99"))
         # Also verify global dispatcher ignores foreign surface cleanly
         self.assertIsNone(dispatch_lifecycle_hook("on_stream_delta", {"surface": "discord", "delta": "x", "delta_type": "reasoning"}))
+
+    async def test_on_stream_delta_accepts_core_kind_reasoning_and_ignores_text(self) -> None:
+        import asyncio as _asyncio
+
+        reg = TurnContextRegistry()
+        tr = FakeCardKitTransport()
+        loop = _asyncio.get_running_loop()
+        sess = CardStreamSession(
+            transport=tr,
+            chat_id="oc_kind",
+            thread_id="th_kind",
+            throttle_ms=0,
+            thinking_throttle_ms=0,
+            qps_limit=1000.0,
+            loop=loop,
+        )
+        reg.register_stream(sess, chat_id="oc_kind", thread_id="th_kind", reply_to="om_kind_1")
+
+        env_map = {
+            "HERMES_SESSION_PLATFORM": "feishu_card2",
+            "HERMES_SESSION_CHAT_ID": "oc_kind",
+            "HERMES_SESSION_THREAD_ID": "th_kind",
+            "HERMES_SESSION_ID": "sess_kind_1",
+        }
+        with patch("hermes_feishu_card2.turn_registry.get_session_env", side_effect=lambda k, d="": env_map.get(k, d)):
+            reg.dispatch_hook("on_stream_start", {"surface": "feishu_card2", "session_id": "sess_kind_1"})
+            # Actual Hermes core payload uses `kind="reasoning"` and `kind="text"`
+            reg.dispatch_hook("on_stream_delta", {"surface": "feishu_card2", "session_id": "sess_kind_1", "kind": "reasoning", "delta": "Step 1: check logs. "})
+            reg.dispatch_hook("on_stream_delta", {"surface": "feishu_card2", "session_id": "sess_kind_1", "kind": "text", "delta": "SHOULD NOT ENTER THINKING"})
+            reg.dispatch_hook("on_stream_delta", {"surface": "feishu_card2", "session_id": "sess_kind_1", "delta_type": "reasoning", "delta": "Step 2: verify."})
+            await _asyncio.sleep(0)
+            await _asyncio.sleep(0)
+
+        self.assertEqual(sess.thinking_text, "Step 1: check logs. Step 2: verify.")
+        post_elems = [c for c in tr.calls if c.get("uri") == "/open-apis/cardkit/v1/cards/:card_id/elements"]
+        self.assertEqual(len(post_elems), 1)
+        panel = json.loads(post_elems[0]["body"]["elements"])[0]
+        self.assertEqual(panel["element_id"], "thinking_panel")
+        self.assertTrue(panel["expanded"])
+        self.assertEqual(panel["header"]["title"]["content"], "Thinking Process")
+        self.assertEqual(panel["header"]["icon"]["token"], "down-small-ccm_outlined")
+
+        await sess.handle_frame("Final answer.", finalize=True)
+
+        # Finalize must close streaming settings FIRST, then PATCH thinking_panel expanded=false
+        elem_patches = [
+            (idx, c) for idx, c in enumerate(tr.calls)
+            if c.get("method") == "PATCH"
+            and c.get("uri") == "/open-apis/cardkit/v1/cards/:card_id/elements/:element_id"
+        ]
+        settings_patches = [
+            (idx, c) for idx, c in enumerate(tr.calls)
+            if c.get("method") == "PATCH"
+            and c.get("uri") == "/open-apis/cardkit/v1/cards/:card_id/settings"
+        ]
+        self.assertEqual(len(elem_patches), 1)
+        patch_idx, patch_call = elem_patches[0]
+        self.assertEqual(patch_call["paths"]["element_id"], "thinking_panel")
+        self.assertEqual(json.loads(patch_call["body"]["partial_element"]), {"expanded": False})
+        self.assertGreater(patch_idx, settings_patches[-1][0])
+
+    async def test_configurable_tool_preview_thinking_cap_and_panel_budget(self) -> None:
+        # 1. _format_tool_preview defaults (80, 2) remain backward compatible, 0 = unlimited
+        long_cmd = "grep -rn show_thinking ~/.hermes/plugins/feishu-card2/*.py && echo " + ("x" * 90)
+        self.assertEqual(len(_format_tool_preview({"command": long_cmd})), 80)
+        self.assertEqual(_format_tool_preview({"command": long_cmd}, max_len=0), long_cmd)
+
+        many_args = {
+            "alpha": "first-value-" + ("a" * 40),
+            "beta": "second-value",
+            "gamma": "third-value",
+            "delta": "fourth-value",
+        }
+        default_params = _format_tool_preview(many_args)
+        self.assertIn("alpha=", default_params)
+        self.assertIn("beta=", default_params)
+        self.assertNotIn("gamma=", default_params)
+        all_params = _format_tool_preview(many_args, max_len=0, max_params=0)
+        self.assertIn("gamma=third-value", all_params)
+        self.assertIn("delta=fourth-value", all_params)
+        self.assertNotIn("...", all_params)
+
+        # 2. _apply_thinking_cap keeps newest tail when > 0 and preserves full text when 0
+        raw_think = "line-1\n" + ("middle " * 30) + "\nnewest-tail"
+        self.assertEqual(_apply_thinking_cap(raw_think, 0), raw_think)
+        capped = _apply_thinking_cap(raw_think, 40)
+        self.assertLessEqual(len(capped), 40)
+        self.assertTrue(capped.endswith("newest-tail"))
+        self.assertTrue(capped.startswith("…"))
+
+        # 3. Multiple long tool calls with tool_preview_chars=0 fold oldest calls under panel_max_bytes
+        tr = FakeCardKitTransport()
+        sess = CardStreamSession(
+            transport=tr,
+            chat_id="oc_budget_tools",
+            throttle_ms=0,
+            thinking_throttle_ms=0,
+            qps_limit=1000.0,
+            tool_preview_chars=0,
+            tool_preview_max_params=0,
+            panel_max_bytes=512,
+        )
+        for i in range(6):
+            await sess.record_tool_start("terminal", {"command": f"cmd_{i}_" + ("a" * 110)})
+            await sess.record_tool_end("terminal")
+        t_md, w_md = sess._prepare_panel_sections()
+        self.assertEqual(t_md, "")
+        self.assertLessEqual(len(w_md.encode("utf-8")), sess.panel_max_bytes)
+        self.assertIn("earlier call", w_md)
+        self.assertIn("cmd_5_", w_md)
+        self.assertNotIn("cmd_0_", w_md)
+
+        # 4. Localized hidden marker for zh
+        sess_zh = CardStreamSession(
+            transport=tr,
+            chat_id="oc_budget_zh",
+            throttle_ms=0,
+            thinking_throttle_ms=0,
+            qps_limit=1000.0,
+            language="zh",
+            tool_preview_chars=0,
+            panel_max_bytes=512,
+        )
+        for i in range(6):
+            await sess_zh.record_tool_start("terminal", {"command": f"命令_{i}_" + ("测试" * 40)})
+        _, w_zh = sess_zh._prepare_panel_sections()
+        self.assertLessEqual(len(w_zh.encode("utf-8")), sess_zh.panel_max_bytes)
+        self.assertIn("已折叠前", w_zh)
+
+        # 5. Single oversized entry (e.g. huge execute_code) clips gracefully with balanced backticks
+        sess_huge = CardStreamSession(
+            transport=tr,
+            chat_id="oc_budget_huge",
+            throttle_ms=0,
+            thinking_throttle_ms=0,
+            qps_limit=1000.0,
+            tool_preview_chars=0,
+            panel_max_bytes=512,
+        )
+        await sess_huge.record_tool_start("execute_code", {"code": "print(" + ("1+" * 600) + "0)"})
+        _, w_huge = sess_huge._prepare_panel_sections()
+        self.assertLessEqual(len(w_huge.encode("utf-8")), sess_huge.panel_max_bytes)
+        self.assertEqual(w_huge.count("`") % 2, 0)
+        self.assertTrue(w_huge.endswith("...`"))
+
+        # 6. Combined thinking + tools share panel_max_bytes budget without exceeding it
+        sess_both = CardStreamSession(
+            transport=tr,
+            chat_id="oc_budget_both",
+            throttle_ms=0,
+            thinking_throttle_ms=0,
+            qps_limit=1000.0,
+            tool_preview_chars=0,
+            thinking_max_chars=0,
+            panel_max_bytes=600,
+        )
+        await sess_both.append_thinking_delta("思考内容 " * 120)
+        for i in range(4):
+            await sess_both.record_tool_start("terminal", {"command": f"job_{i}_" + ("z" * 120)})
+        t_both, w_both = sess_both._prepare_panel_sections()
+        self.assertTrue(t_both)
+        self.assertTrue(w_both)
+        self.assertLessEqual(
+            len(t_both.encode("utf-8")) + len(w_both.encode("utf-8")),
+            sess_both.panel_max_bytes,
+        )
+
+    async def test_thinking_and_tools_panel_has_hr_divider_and_spacing(self) -> None:
+        from hermes_feishu_card2.card_builder import build_thinking_panel_element
+
+        both = build_thinking_panel_element(
+            thinking_text="Step 1: analyze.",
+            tools_text="- ✅ `terminal` — `echo ok`",
+            expanded=True,
+        )
+        self.assertEqual(both.get("vertical_spacing"), "8px")
+        tags = [el.get("tag") for el in both["elements"]]
+        ids = [el.get("element_id") for el in both["elements"]]
+        self.assertEqual(tags, ["markdown", "hr", "markdown"])
+        self.assertEqual(ids, ["thinking_md", "panel_divider", "tools_md"])
+
+        only_think = build_thinking_panel_element(thinking_text="Step 1", tools_text="", include_tools=False)
+        self.assertEqual([el.get("element_id") for el in only_think["elements"]], ["thinking_md"])
+
+        only_tools = build_thinking_panel_element(thinking_text="", tools_text="- ✅ `ls`", include_thinking=False)
+        self.assertEqual([el.get("element_id") for el in only_tools["elements"]], ["tools_md"])
+
+    async def test_fast_thinking_only_turn_parks_card_and_adopts_final_send(self) -> None:
+        import asyncio as _asyncio
+
+        tr = FakeCardKitTransport()
+        cfg = PlatformConfig(enabled=True, extra={"app_id": "cli_park", "app_secret": "sec_park"})
+        adapter = FeishuCard2Adapter(
+            cfg,
+            get_plugin_config=lambda _k, d=None: {"throttle_ms": 0}.get(_k, d),
+            transport=tr,
+        )
+        adapter.remember_message_thread("om_in_park", "om_root_park")
+
+        await adapter.send_stream_frame("", finalize=False, chat_id="oc_park", reply_to="om_in_park")
+        env_map = {
+            "HERMES_SESSION_PLATFORM": "feishu_card2",
+            "HERMES_SESSION_CHAT_ID": "oc_park",
+            "HERMES_SESSION_THREAD_ID": "om_root_park",
+            "HERMES_SESSION_ID": "sess_park_1",
+        }
+        with patch("hermes_feishu_card2.turn_registry.get_session_env", side_effect=lambda k, d="": env_map.get(k, d)):
+            dispatch_lifecycle_hook("on_stream_start", {"surface": "feishu_card2", "session_id": "sess_park_1"})
+            dispatch_lifecycle_hook("on_stream_delta", {"surface": "feishu_card2", "session_id": "sess_park_1", "kind": "reasoning", "delta": "Brief answer in Chinese."})
+            await _asyncio.sleep(0)
+            await _asyncio.sleep(0)
+
+        # Gateway finishes fast short turn with "✅" placeholder while body is still empty -> Card 1 stays parked
+        self.assertTrue(await adapter.send_stream_frame("✅", finalize=True, chat_id="oc_park", reply_to="om_in_park"))
+        body_puts_before = [
+            c for c in tr.calls
+            if c.get("uri") == "/open-apis/cardkit/v1/cards/:card_id/elements/:element_id/content"
+            and c["paths"]["element_id"] == "md_body"
+        ]
+        self.assertEqual(body_puts_before, [])
+
+        # Gateway delivers authoritative final_response via adapter.send() -> adopted into Card 1!
+        final_res = await adapter.send(
+            "oc_park",
+            "你正在用飞书跟我聊（feishu_card2 通道）。",
+            reply_to="om_in_park",
+        )
+        self.assertTrue(final_res.success)
+
+        # Only ONE message sent (the original CardKit card reply) — NO split second card!
+        im_msgs = [c for c in tr.calls if c.get("method") in {"IM_SEND", "IM_REPLY"}]
+        self.assertEqual(len(im_msgs), 1)
+        body_puts_after = [
+            c for c in tr.calls
+            if c.get("uri") == "/open-apis/cardkit/v1/cards/:card_id/elements/:element_id/content"
+            and c["paths"]["element_id"] == "md_body"
+        ]
+        self.assertEqual(body_puts_after[-1]["body"]["content"], "你正在用飞书跟我聊（feishu_card2 通道）。")
+
+        # Streaming closed BEFORE panel collapse PATCH
+        settings_idx = [
+            idx for idx, c in enumerate(tr.calls)
+            if c.get("uri") == "/open-apis/cardkit/v1/cards/:card_id/settings"
+        ][-1]
+        collapse_idx = [
+            idx for idx, c in enumerate(tr.calls)
+            if c.get("method") == "PATCH"
+            and c.get("uri") == "/open-apis/cardkit/v1/cards/:card_id/elements/:element_id"
+            and c["paths"]["element_id"] == "thinking_panel"
+        ][-1]
+        self.assertGreater(collapse_idx, settings_idx)
+
+    async def test_approval_boundary_keeps_card_alive_and_suppresses_post_approval_progress_card(self) -> None:
+        import asyncio as _asyncio
+        import types as _types
+        from gateway.platforms.base import ExecApprovalPrompt
+
+        tr = FakeCardKitTransport()
+        cfg = PlatformConfig(
+            enabled=True,
+            extra={"app_id": "cli_apr", "app_secret": "sec_apr", "allowed_users": ["ou_owner"]},
+        )
+        adapter = FeishuCard2Adapter(
+            cfg,
+            get_plugin_config=lambda _k, d=None: {"throttle_ms": 0}.get(_k, d),
+            transport=tr,
+        )
+        adapter._main_loop = _asyncio.get_running_loop()
+
+        await adapter.send_stream_frame("", finalize=False, chat_id="oc_apr_flow", reply_to="om_in_apr")
+        env_map = {
+            "HERMES_SESSION_PLATFORM": "feishu_card2",
+            "HERMES_SESSION_CHAT_ID": "oc_apr_flow",
+            "HERMES_SESSION_ID": "sess_apr_1",
+        }
+        with patch("hermes_feishu_card2.turn_registry.get_session_env", side_effect=lambda k, d="": env_map.get(k, d)):
+            dispatch_lifecycle_hook("on_stream_start", {"surface": "feishu_card2", "session_id": "sess_apr_1"})
+            dispatch_lifecycle_hook("on_stream_delta", {"surface": "feishu_card2", "session_id": "sess_apr_1", "kind": "reasoning", "delta": "Closing app first."})
+            dispatch_lifecycle_hook("pre_tool_call", {"tool_name": "terminal", "args": {"command": "osascript -e quit"}, "session_id": "sess_apr_1"})
+            await _asyncio.sleep(0)
+            await _asyncio.sleep(0)
+
+            # Gateway triggers _APPROVAL_BOUNDARY and sends "⏸ 等待审批中..." with finalize=True
+            self.assertTrue(await adapter.send_stream_frame("⏸ 等待审批中...", finalize=True, chat_id="oc_apr_flow", reply_to="om_in_apr"))
+
+            # Card 1 must NOT be closed or have "⏸ 等待审批中..." written into md_body
+            body_puts = [
+                c for c in tr.calls
+                if c.get("uri") == "/open-apis/cardkit/v1/cards/:card_id/elements/:element_id/content"
+                and c["paths"]["element_id"] == "md_body"
+            ]
+            self.assertEqual(body_puts, [])
+
+            def _latest_tools_text() -> str:
+                latest = ""
+                for call in tr.calls:
+                    uri = call.get("uri")
+                    if uri == "/open-apis/cardkit/v1/cards/:card_id/elements":
+                        elems = json.loads(call["body"]["elements"])
+                        for el in elems:
+                            for sub in el.get("elements", []):
+                                if sub.get("element_id") == "tools_md":
+                                    latest = sub.get("content", "")
+                    elif uri == "/open-apis/cardkit/v1/cards/:card_id/elements/:element_id" and call.get("method") == "PUT":
+                        el = json.loads(call["body"]["element"])
+                        for sub in el.get("elements", []):
+                            if sub.get("element_id") == "tools_md":
+                                latest = sub.get("content", "")
+                    elif uri == "/open-apis/cardkit/v1/cards/:card_id/elements/:element_id/content" and call["paths"]["element_id"] == "tools_md":
+                        latest = call["body"]["content"]
+                    elif (
+                        uri == "/open-apis/cardkit/v1/cards/:card_id/elements/:element_id"
+                        and call.get("method") == "PATCH"
+                        and call["paths"]["element_id"] == "tools_md"
+                    ):
+                        partial = json.loads(call["body"]["partial_element"])
+                        if "content" in partial:
+                            latest = partial["content"]
+                return latest
+
+            self.assertIn("等待审批中", _latest_tools_text())
+
+            # Send standalone approval card & click Allow Once
+            apr_res = await adapter._send_exec_approval_prompt(
+                ExecApprovalPrompt(
+                    chat_id="oc_apr_flow",
+                    session_key="sk_apr",
+                    text="Run osascript?",
+                    actions=[],
+                    command="osascript -e quit",
+                    description="quit app",
+                    smart_denied=False,
+                    request_id="req_apr_1",
+                )
+            )
+            self.assertTrue(apr_res.success)
+            with (
+                patch("hermes_feishu_card2.card_actions.approval_refusal", return_value=None),
+                patch("hermes_feishu_card2.card_actions.resolve_gateway_approval_card", return_value=1),
+            ):
+                cb_ev = _types.SimpleNamespace(
+                    event=_types.SimpleNamespace(
+                        operator=_types.SimpleNamespace(open_id="ou_owner"),
+                        context=_types.SimpleNamespace(open_chat_id="oc_apr_flow", open_message_id=apr_res.message_id),
+                        action=_types.SimpleNamespace(
+                            tag="button",
+                            value={"hermes_route": "approval", "request_id": "req_apr_1", "session_key": "sk_apr", "choice": "once"},
+                            form_value=None,
+                            name="",
+                        ),
+                    )
+                )
+                adapter._on_card_action(cb_ev)
+            await _asyncio.sleep(0)
+            await _asyncio.sleep(0)
+
+            # Approval notice cleared immediately when clicking Allow Once
+            self.assertNotIn("等待审批中", _latest_tools_text())
+
+            # post_tool_call & subsequent tools continue updating Card 1
+            dispatch_lifecycle_hook("post_tool_call", {"tool_name": "terminal", "result": "ok", "session_id": "sess_apr_1"})
+            dispatch_lifecycle_hook("pre_tool_call", {"tool_name": "terminal", "args": {"command": "sleep 90"}, "session_id": "sess_apr_1"})
+            dispatch_lifecycle_hook("post_tool_call", {"tool_name": "terminal", "result": "load ok", "session_id": "sess_apr_1"})
+            await _asyncio.sleep(0)
+            await _asyncio.sleep(0)
+
+            # Post-approval degraded Gateway progress bubble is suppressed cleanly (zero extra IM_SEND!)
+            calls_before_prog = len(tr.calls)
+            prog_res = await adapter.send("oc_apr_flow", "💻 Running for i in 0 1 2 3 4 + 2 commands\n💻 Running sleep 90 + 11 commands")
+            self.assertTrue(prog_res.success)
+            self.assertTrue((prog_res.message_id or "").startswith("__feishu_card2_stream_progress__:"))
+            edit_prog_res = await adapter.edit_message("oc_apr_flow", prog_res.message_id or "", "💻 Running date")
+            self.assertTrue(edit_prog_res.success)
+            self.assertEqual(len(tr.calls), calls_before_prog)
+
+            # Final answer adopts Card 1 -> still only 2 IM messages total (Card 1 + Approval card)
+            final_res = await adapter.send("oc_apr_flow", "Gemini app 已关闭，负载已恢复正常。")
+            self.assertTrue(final_res.success)
+            latest_tools = _latest_tools_text()
+            self.assertNotIn("等待审批中", latest_tools)
+            self.assertIn("- ✅ `terminal` — `osascript -e quit`", latest_tools)
+            self.assertIn("- ✅ `terminal` — `sleep 90`", latest_tools)
+            im_msgs = [c for c in tr.calls if c.get("method") in {"IM_SEND", "IM_REPLY"}]
+            self.assertEqual(len(im_msgs), 2)
+            final_body_puts = [
+                c for c in tr.calls
+                if c.get("uri") == "/open-apis/cardkit/v1/cards/:card_id/elements/:element_id/content"
+                and c["paths"]["element_id"] == "md_body"
+            ]
+            self.assertEqual(final_body_puts[-1]["body"]["content"], "Gemini app 已关闭，负载已恢复正常。")
+
+    async def test_thinking_only_finalize_during_card_creating_parks_and_adopts_single_card(self) -> None:
+        import asyncio as _asyncio
+
+        tr = FakeCardKitTransport()
+        create_started = _asyncio.Event()
+        allow_create = _asyncio.Event()
+        orig_request_json = tr.request_json
+
+        async def _gated_request_json(method: str, uri: str, *, body=None, paths=None, queries=None):
+            if uri == "/open-apis/cardkit/v1/cards" and method == "POST":
+                create_started.set()
+                await allow_create.wait()
+            return await orig_request_json(method, uri, body=body, paths=paths, queries=queries)
+
+        tr.request_json = _gated_request_json  # type: ignore[method-assign]
+        cfg = PlatformConfig(enabled=True, extra={"app_id": "cli_race", "app_secret": "sec_race"})
+        adapter = FeishuCard2Adapter(
+            cfg,
+            get_plugin_config=lambda _k, d=None: {"throttle_ms": 0}.get(_k, d),
+            transport=tr,
+        )
+        adapter.remember_message_thread("om_race", "om_root_race")
+
+        await adapter.send_stream_frame("", finalize=False, chat_id="oc_race", reply_to="om_race")
+        session = adapter._stream_manager._sessions[("oc_race", "om_root_race")]
+        env_map = {
+            "HERMES_SESSION_PLATFORM": "feishu_card2",
+            "HERMES_SESSION_CHAT_ID": "oc_race",
+            "HERMES_SESSION_THREAD_ID": "om_root_race",
+            "HERMES_SESSION_ID": "sess_race_1",
+        }
+        with patch("hermes_feishu_card2.turn_registry.get_session_env", side_effect=lambda k, d="": env_map.get(k, d)):
+            dispatch_lifecycle_hook("on_stream_start", {"surface": "feishu_card2", "session_id": "sess_race_1"})
+            dispatch_lifecycle_hook(
+                "on_stream_delta",
+                {"surface": "feishu_card2", "session_id": "sess_race_1", "kind": "reasoning", "delta": "First thought. "},
+            )
+            await _asyncio.wait_for(create_started.wait(), timeout=2.0)
+            self.assertEqual(session.state, StreamState.CREATING)
+
+            dispatch_lifecycle_hook(
+                "on_stream_delta",
+                {"surface": "feishu_card2", "session_id": "sess_race_1", "kind": "reasoning", "delta": "Second thought."},
+            )
+            finalize_task = _asyncio.create_task(
+                adapter.send_stream_frame("✅", finalize=True, chat_id="oc_race", reply_to="om_race")
+            )
+            await _asyncio.sleep(0)
+            allow_create.set()
+            self.assertTrue(await _asyncio.wait_for(finalize_task, timeout=2.0))
+
+        # Card 1 must be parked: no streaming_mode=False settings patch and no md_body PUT yet
+        settings_before = [
+            c for c in tr.calls if c.get("uri") == "/open-apis/cardkit/v1/cards/:card_id/settings"
+        ]
+        self.assertEqual(settings_before, [])
+        body_puts_before = [
+            c for c in tr.calls
+            if c.get("uri") == "/open-apis/cardkit/v1/cards/:card_id/elements/:element_id/content"
+            and c["paths"]["element_id"] == "md_body"
+        ]
+        self.assertEqual(body_puts_before, [])
+
+        final_res = await adapter.send("oc_race", "Single merged answer", reply_to="om_race")
+        self.assertTrue(final_res.success)
+
+        im_msgs = [c for c in tr.calls if c.get("method") in {"IM_SEND", "IM_REPLY"}]
+        self.assertEqual(len(im_msgs), 1)
+        body_puts_after = [
+            c for c in tr.calls
+            if c.get("uri") == "/open-apis/cardkit/v1/cards/:card_id/elements/:element_id/content"
+            and c["paths"]["element_id"] == "md_body"
+        ]
+        self.assertEqual(body_puts_after[-1]["body"]["content"], "Single merged answer")
+
+        thinking_contents: list[str] = []
+        for call in tr.calls:
+            uri = call.get("uri")
+            if uri == "/open-apis/cardkit/v1/cards/:card_id/elements":
+                for el in json.loads(call["body"]["elements"]):
+                    for sub in el.get("elements", []):
+                        if sub.get("element_id") == "thinking_md":
+                            thinking_contents.append(sub.get("content", ""))
+            elif uri == "/open-apis/cardkit/v1/cards/:card_id/elements/:element_id/content" and call["paths"]["element_id"] == "thinking_md":
+                thinking_contents.append(call["body"]["content"])
+        self.assertIn("First thought. Second thought.", thinking_contents)
+
+        settings_idx = [
+            idx for idx, c in enumerate(tr.calls)
+            if c.get("uri") == "/open-apis/cardkit/v1/cards/:card_id/settings"
+        ][-1]
+        collapse_idx = [
+            idx for idx, c in enumerate(tr.calls)
+            if c.get("method") == "PATCH"
+            and c.get("uri") == "/open-apis/cardkit/v1/cards/:card_id/elements/:element_id"
+            and c["paths"]["element_id"] == "thinking_panel"
+        ][-1]
+        self.assertGreater(collapse_idx, settings_idx)
+
+    async def test_approval_boundary_during_card_creating_keeps_card_alive(self) -> None:
+        import asyncio as _asyncio
+
+        tr = FakeCardKitTransport()
+        create_started = _asyncio.Event()
+        allow_create = _asyncio.Event()
+        orig_request_json = tr.request_json
+
+        async def _gated_request_json(method: str, uri: str, *, body=None, paths=None, queries=None):
+            if uri == "/open-apis/cardkit/v1/cards" and method == "POST":
+                create_started.set()
+                await allow_create.wait()
+            return await orig_request_json(method, uri, body=body, paths=paths, queries=queries)
+
+        tr.request_json = _gated_request_json  # type: ignore[method-assign]
+        cfg = PlatformConfig(enabled=True, extra={"app_id": "cli_apr_race", "app_secret": "sec_apr_race"})
+        adapter = FeishuCard2Adapter(
+            cfg,
+            get_plugin_config=lambda _k, d=None: {"throttle_ms": 0}.get(_k, d),
+            transport=tr,
+        )
+
+        await adapter.send_stream_frame("", finalize=False, chat_id="oc_apr_race", reply_to="om_apr_race")
+        session = adapter._stream_manager._sessions[("oc_apr_race", "")]
+        env_map = {
+            "HERMES_SESSION_PLATFORM": "feishu_card2",
+            "HERMES_SESSION_CHAT_ID": "oc_apr_race",
+            "HERMES_SESSION_ID": "sess_apr_race",
+        }
+        with patch("hermes_feishu_card2.turn_registry.get_session_env", side_effect=lambda k, d="": env_map.get(k, d)):
+            dispatch_lifecycle_hook("on_stream_start", {"surface": "feishu_card2", "session_id": "sess_apr_race"})
+            dispatch_lifecycle_hook(
+                "pre_tool_call",
+                {"tool_name": "terminal", "args": {"command": "echo hi"}, "session_id": "sess_apr_race"},
+            )
+            await _asyncio.wait_for(create_started.wait(), timeout=2.0)
+            self.assertEqual(session.state, StreamState.CREATING)
+
+            boundary_task = _asyncio.create_task(
+                adapter.send_stream_frame("⏸ 等待审批中...", finalize=True, chat_id="oc_apr_race", reply_to="om_apr_race")
+            )
+            await _asyncio.sleep(0)
+            allow_create.set()
+            self.assertTrue(await _asyncio.wait_for(boundary_task, timeout=2.0))
+
+        self.assertEqual(session.state, StreamState.STREAMING)
+        self.assertTrue(session.awaiting_approval_resume)
+        self.assertIn("等待审批中", session._status_notice)
+
+        body_puts_before = [
+            c for c in tr.calls
+            if c.get("uri") == "/open-apis/cardkit/v1/cards/:card_id/elements/:element_id/content"
+            and c["paths"]["element_id"] == "md_body"
+        ]
+        self.assertEqual(body_puts_before, [])
+
+        final_res = await adapter.send("oc_apr_race", "Done after approval.", reply_to="om_apr_race")
+        self.assertTrue(final_res.success)
+        im_msgs = [c for c in tr.calls if c.get("method") in {"IM_SEND", "IM_REPLY"}]
+        self.assertEqual(len(im_msgs), 1)
+        body_puts_after = [
+            c for c in tr.calls
+            if c.get("uri") == "/open-apis/cardkit/v1/cards/:card_id/elements/:element_id/content"
+            and c["paths"]["element_id"] == "md_body"
+        ]
+        self.assertEqual(body_puts_after[-1]["body"]["content"], "Done after approval.")
+
+    async def test_panel_non_prefix_updates_use_patch_and_prefix_appends_use_put(self) -> None:
+        # Verify _apply_thinking_cap keeps a steady window even when a newline sits in the first quarter
+        text_with_early_nl = "A" * 20 + "\n" + "B" * 200
+        capped_a = _apply_thinking_cap(text_with_early_nl, 120)
+        self.assertEqual(len(capped_a), 120)
+        capped_b = _apply_thinking_cap(text_with_early_nl + "C", 120)
+        self.assertEqual(len(capped_b), 120)
+
+        tr = FakeCardKitTransport()
+        session = CardStreamSession(
+            transport=tr,
+            chat_id="oc_think_patch",
+            throttle_ms=0,
+            thinking_throttle_ms=0,
+            qps_limit=1000.0,
+            thinking_max_chars=30,
+        )
+        await session.handle_frame("", finalize=False)
+        # First delta inserts the panel with initial thinking text
+        await session.append_thinking_delta("Step 1 ")
+        # Second delta stays within 30 chars (pure prefix append) -> streaming PUT .../content
+        await session.append_thinking_delta("analyze.")
+        thinking_puts = [
+            c for c in tr.calls
+            if c.get("method") == "PUT"
+            and c.get("uri") == "/open-apis/cardkit/v1/cards/:card_id/elements/:element_id/content"
+            and c["paths"]["element_id"] == "thinking_md"
+        ]
+        self.assertEqual(len(thinking_puts), 1)
+        self.assertEqual(thinking_puts[0]["body"]["content"], "Step 1 analyze.")
+
+        # Third delta pushes beyond 30 chars (non-prefix head trim) -> silent PATCH .../elements/thinking_md
+        await session.append_thinking_delta(" Checking logs and verification details now.")
+        thinking_patches = [
+            c for c in tr.calls
+            if c.get("method") == "PATCH"
+            and c.get("uri") == "/open-apis/cardkit/v1/cards/:card_id/elements/:element_id"
+            and c["paths"]["element_id"] == "thinking_md"
+        ]
+        self.assertEqual(len(thinking_patches), 1)
+        patched_text = json.loads(thinking_patches[0]["body"]["partial_element"])["content"]
+        self.assertLessEqual(len(patched_text), 30)
+        self.assertTrue(patched_text.startswith("…"))
+        self.assertEqual(
+            len([
+                c for c in tr.calls
+                if c.get("method") == "PUT"
+                and c.get("uri") == "/open-apis/cardkit/v1/cards/:card_id/elements/:element_id/content"
+                and c["paths"]["element_id"] == "thinking_md"
+            ]),
+            1,
+        )
+
+    async def test_tool_timeline_max_entries_rolls_one_line_at_a_time_via_patch(self) -> None:
+        tr = FakeCardKitTransport()
+        session = CardStreamSession(
+            transport=tr,
+            chat_id="oc_tool_roll",
+            throttle_ms=0,
+            thinking_throttle_ms=0,
+            qps_limit=1000.0,
+            tool_timeline_max_entries=3,
+        )
+        await session.handle_frame("", finalize=False)
+        for i in range(1, 6):
+            await session.record_tool_start("terminal", {"command": f"cmd_{i}"})
+            await session.record_tool_end("terminal")
+
+        tools_updates: list[str] = []
+        for c in tr.calls:
+            uri = c.get("uri") or ""
+            paths = c.get("paths") or {}
+            if c.get("method") == "POST" and uri == "/open-apis/cardkit/v1/cards/:card_id/elements":
+                for el in json.loads(c["body"]["elements"]):
+                    for sub in el.get("elements", []):
+                        if sub.get("element_id") == "tools_md":
+                            tools_updates.append(sub.get("content", ""))
+            elif paths.get("element_id") == "tools_md" and c.get("method") == "PUT" and uri.endswith("/content"):
+                tools_updates.append(c["body"]["content"])
+            elif paths.get("element_id") == "tools_md" and c.get("method") == "PATCH" and uri.endswith("/elements/:element_id"):
+                partial = json.loads(c["body"]["partial_element"])
+                if "content" in partial:
+                    tools_updates.append(partial["content"])
+
+        latest = tools_updates[-1]
+        lines = latest.splitlines()
+        self.assertEqual(len(lines), 4)
+        self.assertIn("2 earlier calls hidden", lines[0])
+        self.assertNotIn("cmd_1", latest)
+        self.assertNotIn("cmd_2", latest)
+        self.assertIn("cmd_3", lines[1])
+        self.assertIn("cmd_4", lines[2])
+        self.assertIn("cmd_5", lines[3])
+
+        # Rolling eviction updates used PATCH .../elements/tools_md rather than streaming PUT
+        tools_patches = [
+            c for c in tr.calls
+            if c.get("method") == "PATCH"
+            and c.get("uri") == "/open-apis/cardkit/v1/cards/:card_id/elements/:element_id"
+            and c["paths"]["element_id"] == "tools_md"
+        ]
+        self.assertTrue(any("cmd_4" in json.loads(p["body"]["partial_element"]).get("content", "") for p in tools_patches))
 
 
 if __name__ == "__main__":

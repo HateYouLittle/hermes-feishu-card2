@@ -26,7 +26,12 @@ from .card_builder import (
     build_model_picker_card,
     build_static_card,
 )
-from .card_stream import CardStreamManager, VIRTUAL_STATUS_MSG_PREFIX
+from .card_stream import (
+    CardStreamManager,
+    VIRTUAL_PROGRESS_MSG_PREFIX,
+    VIRTUAL_STATUS_MSG_PREFIX,
+    _is_progress_overlay_block,
+)
 from .config import (
     FeishuCard2BehaviorSettings,
     FeishuCard2Credentials,
@@ -381,6 +386,31 @@ class FeishuCard2Adapter(BasePlatformAdapter):
             )
             if virtual_id:
                 return SendResult(success=True, message_id=virtual_id)
+        if (
+            not isinstance(explicit_card, str)
+            and self.behavior_settings.show_tool_timeline
+            and _is_progress_overlay_block(content or "")
+            and self._stream_manager.has_active_session(chat_id, thread_id=thread_id)
+        ):
+            return SendResult(
+                success=True,
+                message_id=f"{VIRTUAL_PROGRESS_MSG_PREFIX}{chat_id}|{thread_id or ''}",
+            )
+        if (
+            not isinstance(explicit_card, str)
+            and not meta.get("_interim_send")
+            and (content or "").strip()
+        ):
+            adopted_id = await self._stream_manager.adopt_final_send(
+                chat_id,
+                content,
+                thread_id=thread_id,
+            )
+            if adopted_id:
+                return SendResult(
+                    success=True,
+                    message_id="" if adopted_id == "__adopted__" else adopted_id,
+                )
         if isinstance(explicit_card, str):
             return await self._send_one_card_or_text(
                 chat_id=chat_id,
@@ -429,10 +459,13 @@ class FeishuCard2Adapter(BasePlatformAdapter):
         content: str,
         *,
         finalize: bool = False,
+        metadata: Any = None,
     ) -> SendResult:
         """Edit an existing Feishu interactive card or active stream heartbeat notice."""
         if not message_id:
             return SendResult(success=False, error="message_id is required")
+        if message_id.startswith(VIRTUAL_PROGRESS_MSG_PREFIX):
+            return SendResult(success=True, message_id=message_id)
         if message_id.startswith(VIRTUAL_STATUS_MSG_PREFIX):
             ok = await self._stream_manager.update_status_notice_by_virtual_id(
                 message_id,
@@ -458,6 +491,8 @@ class FeishuCard2Adapter(BasePlatformAdapter):
         """Delete a sent Feishu message or clear a virtual stream heartbeat notice."""
         if not message_id:
             return False
+        if message_id.startswith(VIRTUAL_PROGRESS_MSG_PREFIX):
+            return True
         if message_id.startswith(VIRTUAL_STATUS_MSG_PREFIX):
             return await self._stream_manager.clear_status_notice_by_virtual_id(message_id)
         if self.transport is None:
@@ -1056,4 +1091,27 @@ class FeishuCard2Adapter(BasePlatformAdapter):
         )
 
     def _on_card_action(self, data: Any) -> Any:
-        return self._action_router.handle_action_sync(data)
+        resp = self._action_router.handle_action_sync(data)
+        try:
+            event = getattr(data, "event", None)
+            action = getattr(event, "action", None)
+            val = getattr(action, "value", None)
+            if isinstance(val, dict) and val.get("hermes_route") == "approval":
+                ctx = getattr(event, "context", None)
+                chat_id = str(getattr(ctx, "open_chat_id", "") or "").strip()
+                loop = self._main_loop
+                try:
+                    running = asyncio.get_running_loop()
+                except RuntimeError:
+                    running = None
+                if loop is None:
+                    loop = running
+                if chat_id and loop is not None and not loop.is_closed():
+                    coro = self._stream_manager.clear_approval_waiting_notice(chat_id)
+                    if running is loop:
+                        loop.create_task(coro)
+                    else:
+                        asyncio.run_coroutine_threadsafe(coro, loop)
+        except Exception:
+            pass
+        return resp

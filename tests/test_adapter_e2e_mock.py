@@ -270,13 +270,22 @@ class TestAdapterE2EMock(unittest.IsolatedAsyncioTestCase):
             # No extra standalone IM_SEND/IM_REPLY beyond the streaming card itself
             im_sends_after = [c for c in tr.calls if c["method"] in {"IM_SEND", "IM_REPLY"}]
             self.assertEqual(len(im_sends_after), len(im_sends_before))
-            tools_updates = [
-                c["body"]["content"]
-                for c in tr.calls
-                if c["method"] == "PUT"
-                and c["uri"].endswith("/elements/:element_id/content")
-                and c["paths"]["element_id"] == "tools_md"
-            ]
+            def _extract_md_updates(calls: list[dict], element_id: str) -> list[str]:
+                out: list[str] = []
+                for c in calls:
+                    uri = c.get("uri") or ""
+                    paths = c.get("paths") or {}
+                    if paths.get("element_id") != element_id:
+                        continue
+                    if c.get("method") == "PUT" and uri.endswith("/elements/:element_id/content"):
+                        out.append(c["body"]["content"])
+                    elif c.get("method") == "PATCH" and uri.endswith("/elements/:element_id"):
+                        partial = json.loads(c["body"]["partial_element"])
+                        if "content" in partial:
+                            out.append(partial["content"])
+                return out
+
+            tools_updates = _extract_md_updates(tr.calls, "tools_md")
             self.assertTrue(any("3 min — iteration 22/500, terminal" in txt for txt in tools_updates))
 
             # 2. Subsequent edit_message updates the same card in place
@@ -287,25 +296,13 @@ class TestAdapterE2EMock(unittest.IsolatedAsyncioTestCase):
             )
             self.assertTrue(hb2.success)
             self.assertEqual(hb2.message_id, hb1.message_id)
-            tools_updates_2 = [
-                c["body"]["content"]
-                for c in tr.calls
-                if c["method"] == "PUT"
-                and c["uri"].endswith("/elements/:element_id/content")
-                and c["paths"]["element_id"] == "tools_md"
-            ]
+            tools_updates_2 = _extract_md_updates(tr.calls, "tools_md")
             self.assertIn("- ⏳ `terminal` — `pytest -q`\n⏳ Working — 6 min — iteration 39/500, terminal", tools_updates_2[-1])
 
             # 3. Finalize clears the stale ⏳ Working line while keeping tool entry
             await session.record_tool_end("terminal", result="ok")
             await adapter.send_stream_frame("All checks passed.", finalize=True, chat_id="oc_e2e", reply_to="om_in_hb1")
-            tools_updates_final = [
-                c["body"]["content"]
-                for c in tr.calls
-                if c["method"] == "PUT"
-                and c["uri"].endswith("/elements/:element_id/content")
-                and c["paths"]["element_id"] == "tools_md"
-            ]
+            tools_updates_final = _extract_md_updates(tr.calls, "tools_md")
             self.assertEqual(tools_updates_final[-1], "- ✅ `terminal` — `pytest -q`")
 
             # 4. delete_message on virtual id succeeds without IM_DELETE
@@ -489,12 +486,16 @@ class TestAdapterE2EMock(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(ed1.success)
             self.assertEqual(s1._status_notice, "⏳ Working — 6 min — iteration 15/500, terminal")
             self.assertEqual(s2._status_notice, "⏳ Working — 3 min — iteration 22/500, search")
-            put_cards = [
+            updated_cards = [
                 c["paths"]["card_id"]
                 for c in tr.calls
-                if c["method"] == "PUT" and c["uri"].endswith("/elements/:element_id/content")
+                if (
+                    (c["method"] == "PUT" and c["uri"].endswith("/elements/:element_id/content"))
+                    or (c["method"] == "PATCH" and c["uri"].endswith("/elements/:element_id"))
+                )
+                and (c.get("paths") or {}).get("element_id") == "tools_md"
             ]
-            self.assertEqual(put_cards, [s1.card_id])
+            self.assertEqual(updated_cards, [s1.card_id])
 
             # Finalize thread 1 while thread 2 remains active: stale hb1 edit must fail, NOT bleed into thread 2
             await adapter.send_stream_frame("T1 final.", finalize=True, chat_id="oc_group", reply_to="om_c1")

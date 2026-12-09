@@ -29,8 +29,13 @@ from .card_builder import (
 )
 from .config import (
     DEFAULT_LANGUAGE,
+    DEFAULT_PANEL_MAX_BYTES,
+    DEFAULT_THINKING_MAX_CHARS,
     DEFAULT_THINKING_THROTTLE_MS,
     DEFAULT_THROTTLE_MS,
+    DEFAULT_TOOL_PREVIEW_CHARS,
+    DEFAULT_TOOL_PREVIEW_MAX_PARAMS,
+    DEFAULT_TOOL_TIMELINE_MAX_ENTRIES,
     MAX_CARD_BYTES,
     normalize_language,
 )
@@ -45,6 +50,7 @@ ERR_BODY_TOO_LARGE = 200860
 ERR_CARD_SCHEMA_OR_CONTENT = 300309
 ERR_SEQUENCE_CONFLICT = 300317
 VIRTUAL_STATUS_MSG_PREFIX = "__feishu_card2_stream_status__:"
+VIRTUAL_PROGRESS_MSG_PREFIX = "__feishu_card2_stream_progress__:"
 
 _PRIMARY_ARG_KEYS = (
     "command",
@@ -97,7 +103,11 @@ class AsyncTokenBucket:
             await asyncio.sleep(min(wait_s, 0.25))
 
 
-def _format_tool_preview(args: Any, max_len: int = 80) -> str:
+def _format_tool_preview(
+    args: Any,
+    max_len: int = DEFAULT_TOOL_PREVIEW_CHARS,
+    max_params: int = DEFAULT_TOOL_PREVIEW_MAX_PARAMS,
+) -> str:
     """Extract a readable single-line command/path preview for the collapsible panel."""
     if args is None:
         return ""
@@ -109,19 +119,106 @@ def _format_tool_preview(args: Any, max_len: int = 80) -> str:
                 chosen = " ".join(str(val).split())
                 break
         if not chosen:
+            items = list(args.items()) if max_params <= 0 else list(args.items())[:max_params]
+            per_val_cap = (
+                0
+                if max_len <= 0
+                else (36 if max_len == DEFAULT_TOOL_PREVIEW_CHARS else max(36, max_len))
+            )
             parts = []
-            for k, v in list(args.items())[:2]:
+            for k, v in items:
                 s = " ".join(str(v).split())
-                if len(s) > 36:
-                    s = s[:33] + "..."
+                if per_val_cap > 0 and len(s) > per_val_cap:
+                    s = s[: per_val_cap - 3] + "..."
                 parts.append(f"{k}={s}")
             chosen = ", ".join(parts)
     else:
         chosen = " ".join(str(args).split())
     chosen = chosen.replace("`", "'")
-    if len(chosen) > max_len:
+    if max_len > 0 and len(chosen) > max_len:
+        if max_len <= 3:
+            return chosen[:max_len]
         return chosen[: max_len - 3] + "..."
     return chosen
+
+
+def _utf8_bytes(text: str) -> int:
+    return len((text or "").encode("utf-8"))
+
+
+def _clip_head_utf8(text: str, max_bytes: int, suffix: str = "...") -> str:
+    """Keep the leading prefix of ``text`` fitting within ``max_bytes`` UTF-8 bytes."""
+    if max_bytes <= 0 or not text:
+        return ""
+    raw = text.encode("utf-8")
+    if len(raw) <= max_bytes:
+        return text
+    suffix_b = suffix.encode("utf-8") if suffix else b""
+    if len(suffix_b) >= max_bytes:
+        return suffix_b[:max_bytes].decode("utf-8", errors="ignore")
+    kept = raw[: max_bytes - len(suffix_b)].decode("utf-8", errors="ignore")
+    return f"{kept}{suffix}"
+
+
+def _tail_utf8(text: str, max_bytes: int, prefix: str = "… ") -> str:
+    """Keep the newest UTF-8 tail of ``text`` within ``max_bytes`` cleanly."""
+    if max_bytes <= 0 or not text:
+        return ""
+    raw = text.encode("utf-8")
+    if len(raw) <= max_bytes:
+        return text
+    prefix_b = prefix.encode("utf-8") if prefix else b""
+    if len(prefix_b) >= max_bytes:
+        return raw[-max_bytes:].decode("utf-8", errors="ignore")
+    avail = max_bytes - len(prefix_b)
+    tail = raw[-avail:].decode("utf-8", errors="ignore")
+    if tail.startswith("\n"):
+        tail = tail.lstrip("\n")
+        return f"…\n{tail}" if tail else "…"
+    return f"{prefix}{tail}"
+
+
+def _apply_thinking_cap(text: str, max_chars: int) -> str:
+    """Optionally cap thinking text to a steady window of the newest ``max_chars`` chars (0 = unlimited)."""
+    if max_chars <= 0 or len(text) <= max_chars:
+        return text
+    if max_chars <= 2:
+        return text[-max_chars:]
+    avail = max(1, max_chars - 2)
+    tail = text[-avail:]
+    if tail.startswith("\n"):
+        tail = tail.lstrip("\n")
+        return f"…\n{tail}" if tail else "…"
+    return f"… {tail}"
+
+
+def _format_tool_entry_line(entry: dict[str, str], *, preview_override: Optional[str] = None) -> str:
+    status = entry.get("status", "running")
+    icon = "✅" if status == "done" else ("❌" if status == "error" else "⏳")
+    tool = entry.get("tool", "tool")
+    preview = entry.get("preview", "") if preview_override is None else preview_override
+    if preview:
+        return f"- {icon} `{tool}` — `{preview}`"
+    return f"- {icon} `{tool}`"
+
+
+def _clip_tool_entry_line_utf8(entry: dict[str, str], max_bytes: int) -> str:
+    full = _format_tool_entry_line(entry)
+    if _utf8_bytes(full) <= max_bytes:
+        return full
+    status = entry.get("status", "running")
+    icon = "✅" if status == "done" else ("❌" if status == "error" else "⏳")
+    tool = entry.get("tool", "tool")
+    base = f"- {icon} `{tool}`"
+    prefix = f"{base} — `"
+    suffix = "`"
+    preview = entry.get("preview", "")
+    if not preview:
+        return _clip_head_utf8(base, max_bytes, suffix="")
+    avail_preview = max_bytes - _utf8_bytes(prefix) - _utf8_bytes(suffix)
+    if avail_preview <= 4:
+        return _clip_head_utf8(base, max_bytes, suffix="")
+    return f"{prefix}{_clip_head_utf8(preview, avail_preview)}{suffix}"
 
 
 def _strip_stream_cursor(text: str) -> str:
@@ -160,6 +257,14 @@ def _is_progress_overlay_block(block: str) -> bool:
     return saw_tool_header and not in_fence
 
 
+def _is_approval_boundary_text(text: str) -> bool:
+    """Detect Hermes Gateway approval-boundary placeholders so Card 1 stays open."""
+    s = (text or "").strip().lower()
+    if not s:
+        return False
+    return ("等待审批" in s) or ("awaiting approval" in s) or ("waiting for approval" in s)
+
+
 def _strip_tool_progress_overlay(text: str) -> str:
     """Suppress temporary Gateway tool-progress overlay lines already tracked in thinking_panel."""
     if not text or not text.strip():
@@ -191,6 +296,11 @@ class CardStreamSession:
         qps_limit: float = 10.0,
         max_card_bytes: int = MAX_CARD_BYTES,
         language: str = DEFAULT_LANGUAGE,
+        tool_preview_chars: int = DEFAULT_TOOL_PREVIEW_CHARS,
+        tool_preview_max_params: int = DEFAULT_TOOL_PREVIEW_MAX_PARAMS,
+        tool_timeline_max_entries: int = DEFAULT_TOOL_TIMELINE_MAX_ENTRIES,
+        thinking_max_chars: int = DEFAULT_THINKING_MAX_CHARS,
+        panel_max_bytes: int = DEFAULT_PANEL_MAX_BYTES,
         fallback_send_fn: Optional[Callable[[str, str, Optional[str], Optional[str]], Awaitable[bool]]] = None,
         loop: Optional[asyncio.AbstractEventLoop] = None,
     ) -> None:
@@ -204,6 +314,11 @@ class CardStreamSession:
         self.thinking_throttle_ms = max(0, int(thinking_throttle_ms))
         self.max_card_bytes = max_card_bytes
         self.language = normalize_language(language)
+        self.tool_preview_chars = max(0, int(tool_preview_chars))
+        self.tool_preview_max_params = max(0, int(tool_preview_max_params))
+        self.tool_timeline_max_entries = max(0, int(tool_timeline_max_entries))
+        self.thinking_max_chars = max(0, int(thinking_max_chars))
+        self.panel_max_bytes = min(max(512, int(panel_max_bytes)), max(2048, self.max_card_bytes // 2))
         self._fallback_send_fn = fallback_send_fn
         self.loop = loop
 
@@ -236,6 +351,8 @@ class CardStreamSession:
         self._pending_panel_task: Optional[asyncio.Task[Any]] = None
         self._interrupted: bool = False
         self._part_index: int = 1
+        self.awaiting_approval_resume: bool = False
+        self._approval_notice_active: bool = False
 
     def _next_sequence(self) -> int:
         self._sequence += 1
@@ -247,24 +364,103 @@ class CardStreamSession:
             return f"{self._carry_prefix}{tail}"
         return tail
 
+    def _format_hidden_tools_line(self, count: int) -> str:
+        if count == 1:
+            return t("panel_tools_hidden_one", self.language)
+        return t("panel_tools_hidden", self.language, count=count)
+
+    def _render_tools_markdown_budgeted(self, byte_budget: Optional[int] = None) -> str:
+        notice = self._status_notice.strip()
+        if not self.show_tool_timeline or not self._tool_entries:
+            if not notice:
+                return ""
+            return _clip_head_utf8(notice, byte_budget) if byte_budget is not None else notice
+
+        total = len(self._tool_entries)
+        if self.tool_timeline_max_entries > 0 and total > self.tool_timeline_max_entries:
+            visible_entries = self._tool_entries[-self.tool_timeline_max_entries :]
+            pre_hidden = total - len(visible_entries)
+        else:
+            visible_entries = self._tool_entries
+            pre_hidden = 0
+
+        visible_lines = [_format_tool_entry_line(entry) for entry in visible_entries]
+        initial_lines = ([self._format_hidden_tools_line(pre_hidden)] if pre_hidden > 0 else []) + visible_lines
+        if byte_budget is None:
+            return "\n".join(initial_lines + ([notice] if notice else []))
+
+        notice_bytes = (_utf8_bytes(notice) + 1) if notice else 0
+        entries_budget = max(0, byte_budget - notice_bytes)
+        joined_initial = "\n".join(initial_lines)
+        if _utf8_bytes(joined_initial) <= entries_budget:
+            return "\n".join(initial_lines + ([notice] if notice else []))
+
+        picked_rev: list[str] = []
+        picked_bytes = 0
+        vis_count = len(visible_lines)
+        for line in reversed(visible_lines):
+            line_b = _utf8_bytes(line)
+            hidden = pre_hidden + (vis_count - (len(picked_rev) + 1))
+            marker_b = (_utf8_bytes(self._format_hidden_tools_line(hidden)) + 1) if hidden > 0 else 0
+            sep_b = 1 if picked_rev else 0
+            if picked_bytes + sep_b + line_b + marker_b <= entries_budget:
+                picked_rev.append(line)
+                picked_bytes += sep_b + line_b
+            else:
+                break
+
+        if not picked_rev:
+            hidden = total - 1
+            marker = self._format_hidden_tools_line(hidden) if hidden > 0 else ""
+            marker_b = (_utf8_bytes(marker) + 1) if marker else 0
+            single_budget = entries_budget - marker_b
+            if single_budget <= 24 and marker:
+                single_budget = entries_budget
+                marker = ""
+            clipped_line = _clip_tool_entry_line_utf8(visible_entries[-1], single_budget)
+            out = ([marker] if marker else []) + ([clipped_line] if clipped_line else [])
+            if notice:
+                out.append(notice)
+            return "\n".join(out)
+
+        hidden = total - len(picked_rev)
+        out: list[str] = []
+        if hidden > 0:
+            out.append(self._format_hidden_tools_line(hidden))
+        out.extend(reversed(picked_rev))
+        if notice:
+            out.append(notice)
+        return "\n".join(out)
+
     def _render_tools_markdown(self) -> str:
-        lines: list[str] = []
-        if self.show_tool_timeline:
-            for entry in self._tool_entries:
-                status = entry.get("status", "running")
-                icon = "✅" if status == "done" else ("❌" if status == "error" else "⏳")
-                tool = entry.get("tool", "tool")
-                preview = entry.get("preview", "")
-                if preview:
-                    lines.append(f"- {icon} `{tool}` — `{preview}`")
-                else:
-                    lines.append(f"- {icon} `{tool}`")
-        if self._status_notice:
-            lines.append(self._status_notice)
-        return "\n".join(lines)
+        return self._render_tools_markdown_budgeted(None)
+
+    def _prepare_panel_sections(self) -> tuple[str, str]:
+        """Apply char cap + combined UTF-8 byte budget across thinking & tool sections."""
+        raw_thinking = self.thinking_text.strip() if self.show_thinking else ""
+        thinking_capped = _apply_thinking_cap(raw_thinking, self.thinking_max_chars) if raw_thinking else ""
+        tools_unbounded = self._render_tools_markdown_budgeted(None).strip()
+
+        t_bytes = _utf8_bytes(thinking_capped)
+        w_bytes = _utf8_bytes(tools_unbounded)
+        budget = self.panel_max_bytes
+        if t_bytes + w_bytes <= budget:
+            return thinking_capped, tools_unbounded
+
+        if not thinking_capped:
+            return "", self._render_tools_markdown_budgeted(budget).strip()
+        if not tools_unbounded:
+            return _tail_utf8(thinking_capped, budget).strip(), ""
+
+        half = budget // 2
+        if t_bytes <= half:
+            return thinking_capped, self._render_tools_markdown_budgeted(budget - t_bytes).strip()
+        if w_bytes <= half:
+            return _tail_utf8(thinking_capped, budget - w_bytes).strip(), tools_unbounded
+        return _tail_utf8(thinking_capped, half).strip(), self._render_tools_markdown_budgeted(budget - half).strip()
 
     def can_accept_status_notice(self) -> bool:
-        return self.state in {StreamState.IDLE, StreamState.STREAMING} and (
+        return self.state in {StreamState.IDLE, StreamState.CREATING, StreamState.STREAMING} and (
             self.show_tool_timeline or self.show_thinking
         )
 
@@ -343,7 +539,11 @@ class CardStreamSession:
 
         if finalize:
             self._cancel_timers()
-            if not self.full_text.strip() and clean_text.strip() == "✅" and self._tool_entries:
+            if (
+                not self.full_text.strip()
+                and clean_text.strip() == "✅"
+                and (self._tool_entries or self.thinking_text.strip())
+            ):
                 self.full_text = t("stream_completed_body", self.language)
             elif clean_text:
                 self.full_text = clean_text
@@ -364,16 +564,34 @@ class CardStreamSession:
         self._schedule_body_flush((self.throttle_ms - elapsed_ms) / 1000.0)
         return True
 
+    def _clear_approval_notice_if_active(self) -> None:
+        if self._approval_notice_active:
+            self._status_notice = ""
+            self._approval_notice_active = False
+
+    async def flush_panel_now(self) -> None:
+        if self.state in {StreamState.CLOSED, StreamState.FALLBACK_STATIC}:
+            return
+        self._cancel_panel_timer()
+        async with self._card_lock:
+            await self._flush_panel_locked()
+
     async def append_thinking_delta(self, delta: str) -> None:
         if not self.show_thinking or not delta or self.state in {StreamState.CLOSED, StreamState.FALLBACK_STATIC}:
             return
+        self._clear_approval_notice_if_active()
         self.thinking_text += delta
         await self._maybe_flush_panel()
 
     async def record_tool_start(self, tool_name: str, args: Any = None) -> None:
         if not self.show_tool_timeline or self.state in {StreamState.CLOSED, StreamState.FALLBACK_STATIC}:
             return
-        preview = _format_tool_preview(args)
+        self._clear_approval_notice_if_active()
+        preview = _format_tool_preview(
+            args,
+            max_len=self.tool_preview_chars,
+            max_params=self.tool_preview_max_params,
+        )
         idx = len(self._tool_entries)
         self._tool_entries.append({"tool": tool_name, "preview": preview, "status": "running"})
         self._active_tools.setdefault(tool_name, []).append(idx)
@@ -382,6 +600,7 @@ class CardStreamSession:
     async def record_tool_end(self, tool_name: str, *, result: Any = None, error: Any = None) -> None:
         if not self.show_tool_timeline or self.state in {StreamState.CLOSED, StreamState.FALLBACK_STATIC}:
             return
+        self._clear_approval_notice_if_active()
         new_status = "error" if error else "done"
         queue = self._active_tools.get(tool_name)
         if queue:
@@ -587,6 +806,7 @@ class CardStreamSession:
 
             had_status = bool(self._status_notice)
             self._status_notice = ""
+            self._approval_notice_active = False
             if self.thinking_text.strip() or self._tool_entries or had_status:
                 await self._flush_panel_locked()
 
@@ -596,6 +816,14 @@ class CardStreamSession:
             seg = self._last_sent_body or prepare_card_markdown(self._current_raw_segment())
             summary = " ".join(seg.split()).strip()[:60] or t("stream_summary_completed", self.language)
             await self._patch_settings_safe(streaming_mode=False, summary=summary)
+            if self._panel_inserted and self.card_id:
+                collapse_res = await self._patch_element_safe(EL_THINKING_PANEL, {"expanded": False})
+                if not getattr(collapse_res, "ok", False):
+                    logger.warning(
+                        "[feishu_card2] CardKit panel collapse failed code=%s msg=%s",
+                        getattr(collapse_res, "code", None),
+                        getattr(collapse_res, "msg", ""),
+                    )
             self.state = StreamState.CLOSED
             return True
 
@@ -632,6 +860,9 @@ class CardStreamSession:
     async def _maybe_flush_panel(self) -> None:
         if self.state in {StreamState.CLOSED, StreamState.FALLBACK_STATIC}:
             return
+        if self.state == StreamState.CREATING or self._card_lock.locked():
+            self._schedule_panel_flush(max(0.01, self.thinking_throttle_ms / 1000.0))
+            return
         now = time.monotonic()
         elapsed_ms = (now - self._last_panel_flush_at) * 1000.0
         if not self._panel_inserted or self.thinking_throttle_ms <= 0 or elapsed_ms >= self.thinking_throttle_ms:
@@ -644,8 +875,7 @@ class CardStreamSession:
     async def _flush_panel_locked(self) -> None:
         if self.state in {StreamState.CLOSED, StreamState.FALLBACK_STATIC}:
             return
-        thinking_md = self.thinking_text.strip()
-        tools_md = self._render_tools_markdown().strip()
+        thinking_md, tools_md = self._prepare_panel_sections()
         has_thinking = bool(self.show_thinking and thinking_md)
         has_tools = bool(tools_md)
         if not has_thinking and not has_tools:
@@ -669,7 +899,7 @@ class CardStreamSession:
             panel = build_thinking_panel_element(
                 thinking_text=thinking_md,
                 tools_text=tools_md,
-                expanded=False,
+                expanded=True,
                 include_thinking=has_thinking,
                 include_tools=has_tools,
                 lang=self.language,
@@ -683,8 +913,8 @@ class CardStreamSession:
                 self._panel_inserted = True
                 self._panel_has_thinking = has_thinking
                 self._panel_has_tools = has_tools
-                self._last_sent_thinking = thinking_md[-8000:] if has_thinking else ""
-                self._last_sent_tools = tools_md[-4000:] if has_tools else ""
+                self._last_sent_thinking = thinking_md if has_thinking else ""
+                self._last_sent_tools = tools_md if has_tools else ""
                 self._last_panel_flush_at = time.monotonic()
             return
 
@@ -692,7 +922,7 @@ class CardStreamSession:
             panel = build_thinking_panel_element(
                 thinking_text=thinking_md,
                 tools_text=tools_md,
-                expanded=False,
+                expanded=True,
                 include_thinking=has_thinking,
                 include_tools=has_tools,
                 lang=self.language,
@@ -701,24 +931,29 @@ class CardStreamSession:
             if res.ok:
                 self._panel_has_thinking = has_thinking
                 self._panel_has_tools = has_tools
-                self._last_sent_thinking = thinking_md[-8000:] if has_thinking else ""
-                self._last_sent_tools = tools_md[-4000:] if has_tools else ""
+                self._last_sent_thinking = thinking_md if has_thinking else ""
+                self._last_sent_tools = tools_md if has_tools else ""
                 self._last_panel_flush_at = time.monotonic()
             return
 
-        if has_thinking and self._panel_has_thinking:
-            target_thinking = thinking_md[-8000:]
-            if target_thinking != self._last_sent_thinking:
-                r1 = await self._put_content_simple(EL_THINKING_MD, target_thinking)
-                if r1.ok:
-                    self._last_sent_thinking = target_thinking
-        if has_tools and self._panel_has_tools:
-            target_tools = tools_md[-4000:]
-            if target_tools != self._last_sent_tools:
-                r2 = await self._put_content_simple(EL_TOOLS_MD, target_tools)
-                if r2.ok:
-                    self._last_sent_tools = target_tools
+        if has_thinking and self._panel_has_thinking and thinking_md != self._last_sent_thinking:
+            r1 = await self._update_panel_markdown_element(EL_THINKING_MD, self._last_sent_thinking, thinking_md)
+            if r1.ok:
+                self._last_sent_thinking = thinking_md
+        if has_tools and self._panel_has_tools and tools_md != self._last_sent_tools:
+            r2 = await self._update_panel_markdown_element(EL_TOOLS_MD, self._last_sent_tools, tools_md)
+            if r2.ok:
+                self._last_sent_tools = tools_md
         self._last_panel_flush_at = time.monotonic()
+
+    async def _update_panel_markdown_element(self, element_id: str, prev_content: str, new_content: str) -> Any:
+        """Use streaming PUT only for pure prefix appends; PATCH silently on rewrites to prevent typewriter replay jitter."""
+        if not prev_content or new_content.startswith(prev_content):
+            return await self._put_content_simple(element_id, new_content)
+        res = await self._patch_element_safe(element_id, {"content": new_content})
+        if res.ok:
+            return res
+        return await self._put_content_simple(element_id, new_content)
 
     async def _put_content_with_recovery(self, element_id: str, content: str) -> str:
         """Returns 'ok', 'rollover', or 'fallback'."""
@@ -777,6 +1012,21 @@ class CardStreamSession:
             paths={"card_id": self.card_id, "element_id": element_id},
             body={
                 "element": json.dumps(element, ensure_ascii=False),
+                "sequence": seq,
+                "uuid": str(uuid.uuid4()),
+            },
+        )
+
+    async def _patch_element_safe(self, element_id: str, partial_element: dict[str, Any]) -> Any:
+        assert self.card_id is not None
+        await self._bucket.acquire()
+        seq = self._next_sequence()
+        return await self.transport.request_json(
+            "PATCH",
+            "/open-apis/cardkit/v1/cards/:card_id/elements/:element_id",
+            paths={"card_id": self.card_id, "element_id": element_id},
+            body={
+                "partial_element": json.dumps(partial_element, ensure_ascii=False),
                 "sequence": seq,
                 "uuid": str(uuid.uuid4()),
             },
@@ -896,9 +1146,47 @@ class CardStreamManager:
         self._adapter = adapter
         self._registry = registry
         self._sessions: dict[tuple[str, str], CardStreamSession] = {}
+        self._pending_final_cards: dict[tuple[str, str], CardStreamSession] = {}
+        self._pending_final_timers: dict[tuple[str, str], asyncio.Task[Any]] = {}
 
     def _key(self, chat_id: str, thread_id: Optional[str]) -> tuple[str, str]:
         return (chat_id, thread_id or "")
+
+    def _cancel_pending_final_timer(self, key: tuple[str, str]) -> None:
+        task = self._pending_final_timers.pop(key, None)
+        if task is not None and not task.done():
+            task.cancel()
+
+    async def _flush_stale_pending_final(self, key: tuple[str, str]) -> None:
+        self._cancel_pending_final_timer(key)
+        stale = self._pending_final_cards.pop(key, None)
+        if stale is not None and stale.state == StreamState.STREAMING:
+            await stale.handle_frame("✅", finalize=True)
+
+    def _schedule_pending_final_fallback(
+        self,
+        key: tuple[str, str],
+        session: CardStreamSession,
+        delay_s: float = 10.0,
+    ) -> None:
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+
+        async def _timeout_close() -> None:
+            try:
+                await asyncio.sleep(delay_s)
+            except asyncio.CancelledError:
+                return
+            current = self._pending_final_cards.get(key)
+            if current is session:
+                self._pending_final_cards.pop(key, None)
+                self._pending_final_timers.pop(key, None)
+                if session.state == StreamState.STREAMING:
+                    await session.handle_frame("✅", finalize=True)
+
+        self._pending_final_timers[key] = loop.create_task(_timeout_close())
 
     async def handle_stream_frame(
         self,
@@ -916,6 +1204,7 @@ class CardStreamManager:
         session = self._sessions.get(key)
 
         if session is None or session.state == StreamState.CLOSED:
+            await self._flush_stale_pending_final(key)
             settings = self._adapter.behavior_settings
             try:
                 loop = asyncio.get_running_loop()
@@ -940,6 +1229,10 @@ class CardStreamManager:
                 show_tool_timeline=settings.show_tool_timeline,
                 throttle_ms=settings.throttle_ms,
                 language=settings.language,
+                tool_preview_chars=settings.tool_preview_chars,
+                tool_preview_max_params=settings.tool_preview_max_params,
+                tool_timeline_max_entries=settings.tool_timeline_max_entries,
+                thinking_max_chars=settings.thinking_max_chars,
                 fallback_send_fn=_fallback_send,
                 loop=loop,
             )
@@ -950,6 +1243,48 @@ class CardStreamManager:
                 thread_id=thread_id,
                 reply_to=reply_to,
             )
+
+        if session.awaiting_approval_resume and not finalize:
+            if not (text or "").strip():
+                return True
+            session.awaiting_approval_resume = False
+            session._clear_approval_notice_if_active()
+
+        if (
+            finalize
+            and session.state in {StreamState.IDLE, StreamState.CREATING, StreamState.STREAMING}
+            and not session.full_text.strip()
+        ):
+            stripped = (text or "").strip()
+            if _is_approval_boundary_text(stripped):
+                session.awaiting_approval_resume = True
+                session._approval_notice_active = True
+                await session.set_status_notice(stripped)
+                return True
+            if stripped in {"", "✅"} and (
+                session.state == StreamState.CREATING
+                or session.card_id
+                or session.thinking_text.strip()
+                or session._tool_entries
+            ):
+                await session.flush_panel_now()
+                if (
+                    session.state == StreamState.STREAMING
+                    and session.card_id
+                    and (session.thinking_text.strip() or session._tool_entries)
+                ):
+                    self._sessions.pop(key, None)
+                    self._registry.unregister_stream(session)
+                    self._cancel_pending_final_timer(key)
+                    self._pending_final_cards[key] = session
+                    self._schedule_pending_final_fallback(key, session)
+                    logger.info(
+                        "[feishu_card2] Parked stream card (%s) for final-send adoption (chat=%s, thread=%s)",
+                        session.card_id,
+                        chat_id,
+                        thread_id or "",
+                    )
+                    return True
 
         ok = await session.handle_frame(text, finalize=finalize)
         if finalize or session.state == StreamState.CLOSED:
@@ -964,6 +1299,17 @@ class CardStreamManager:
         reason: Optional[str] = None,
     ) -> None:
         key = self._key(chat_id, thread_id)
+        self._cancel_pending_final_timer(key)
+        pending = self._pending_final_cards.pop(key, None)
+        if pending is None and thread_id:
+            for k in [k for k in self._pending_final_cards if k[0] == chat_id]:
+                self._cancel_pending_final_timer(k)
+                pending = self._pending_final_cards.pop(k, None)
+                if pending is not None:
+                    break
+        if pending is not None:
+            await pending.interrupt(reason=reason)
+
         session = self._sessions.pop(key, None)
         if session is None and thread_id:
             for k in [k for k in self._sessions if k[0] == chat_id]:
@@ -975,6 +1321,60 @@ class CardStreamManager:
                 await session.interrupt(reason=reason)
             finally:
                 self._registry.unregister_stream(session)
+
+    def has_active_session(self, chat_id: str, thread_id: Optional[str] = None) -> bool:
+        return self._find_active_session(chat_id, thread_id) is not None
+
+    async def clear_approval_waiting_notice(self, chat_id: str, thread_id: Optional[str] = None) -> None:
+        targets: list[CardStreamSession] = []
+        if thread_id:
+            sess = self._sessions.get(self._key(chat_id, thread_id))
+            if sess is not None and sess._approval_notice_active:
+                targets.append(sess)
+        else:
+            for (cid, _tid), sess in list(self._sessions.items()):
+                if cid == chat_id and sess._approval_notice_active:
+                    targets.append(sess)
+        for sess in targets:
+            sess._approval_notice_active = False
+            await sess.clear_status_notice()
+
+    async def adopt_final_send(
+        self,
+        chat_id: str,
+        content: str,
+        *,
+        thread_id: Optional[str] = None,
+    ) -> Optional[str]:
+        """Deliver a final ``adapter.send()`` into a parked or approval-suspended Card 1."""
+        key = self._key(chat_id, thread_id)
+        self._cancel_pending_final_timer(key)
+        session = self._pending_final_cards.pop(key, None)
+        if session is None:
+            candidate = self._sessions.get(key)
+            if (
+                candidate is not None
+                and candidate.awaiting_approval_resume
+                and candidate.state in {StreamState.CREATING, StreamState.STREAMING}
+            ):
+                session = self._sessions.pop(key, None)
+                self._registry.unregister_stream(session)
+        if session is not None and session.state == StreamState.CREATING:
+            await session.flush_panel_now()
+        if session is None or session.state != StreamState.STREAMING or not session.card_id:
+            return None
+        session.awaiting_approval_resume = False
+        session._clear_approval_notice_if_active()
+        ok = await session.handle_frame(content, finalize=True)
+        if ok:
+            logger.info(
+                "[feishu_card2] Adopted final send into card (%s) (chat=%s, thread=%s)",
+                session.card_id,
+                chat_id,
+                thread_id or "",
+            )
+            return session.card_message_id or "__adopted__"
+        return None
 
     def _find_active_session(
         self,

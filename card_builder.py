@@ -17,6 +17,7 @@ from .i18n import get_approval_choice_label, t
 EL_STATUS_PLACEHOLDER = validate_element_id("status_placeholder")
 EL_THINKING_PANEL = validate_element_id("thinking_panel")
 EL_THINKING_MD = validate_element_id("thinking_md")
+EL_PANEL_DIVIDER = validate_element_id("panel_divider")
 EL_TOOLS_MD = validate_element_id("tools_md")
 EL_MD_BODY = validate_element_id("md_body")
 EL_FOOTER_NOTE = validate_element_id("footer_note")
@@ -97,7 +98,9 @@ def build_thinking_panel_element(
     clean_tools = tools_text.strip()
 
     inner_elements: list[dict[str, Any]] = []
-    if include_thinking and clean_thinking:
+    show_thinking_block = bool(include_thinking and clean_thinking)
+    show_tools_block = bool(include_tools and clean_tools)
+    if show_thinking_block:
         inner_elements.append(
             {
                 "tag": "markdown",
@@ -105,7 +108,14 @@ def build_thinking_panel_element(
                 "content": clean_thinking,
             }
         )
-    if include_tools and clean_tools:
+    if show_thinking_block and show_tools_block:
+        inner_elements.append(
+            {
+                "tag": "hr",
+                "element_id": EL_PANEL_DIVIDER,
+            }
+        )
+    if show_tools_block:
         inner_elements.append(
             {
                 "tag": "markdown",
@@ -137,8 +147,17 @@ def build_thinking_panel_element(
         "tag": "collapsible_panel",
         "element_id": EL_THINKING_PANEL,
         "expanded": expanded,
+        "vertical_spacing": "8px",
         "header": {
             "title": {"tag": "plain_text", "content": resolved_title[:60]},
+            "vertical_align": "center",
+            "icon": {
+                "tag": "standard_icon",
+                "token": "down-small-ccm_outlined",
+                "size": "16px 16px",
+            },
+            "icon_position": "right",
+            "icon_expanded_angle": -180,
         },
         "border": {"color": "grey", "corner_radius": "5px"},
         "padding": "8px",

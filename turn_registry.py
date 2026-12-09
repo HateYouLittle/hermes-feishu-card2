@@ -151,7 +151,7 @@ class TurnContextRegistry:
             return None
 
         if hook_name == "on_stream_delta":
-            delta_type = str(kwargs.get("delta_type") or "").lower()
+            delta_type = str(kwargs.get("delta_type") or kwargs.get("kind") or "").lower()
             delta = str(kwargs.get("delta") or "")
             if delta_type == "reasoning" and delta:
                 _schedule_on_session_loop(session, session.append_thinking_delta(delta))

@@ -60,6 +60,14 @@ MESSAGES: dict[str, dict[str, str]] = {
         "en": "Thinking Process",
         "zh": "思考过程",
     },
+    "panel_tools_hidden_one": {
+        "en": "… 1 earlier call hidden",
+        "zh": "… 已折叠前 1 条工具调用",
+    },
+    "panel_tools_hidden": {
+        "en": "… {count} earlier calls hidden",
+        "zh": "… 已折叠前 {count} 条工具调用",
+    },
     "heartbeat_min_markers": {
         "en": " min",
         "zh": "分钟|分鐘",
