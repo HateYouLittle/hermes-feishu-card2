@@ -3,7 +3,7 @@ label: Feishu Card 2.0
 kind: platform
 manifest_version: 2
 api_version: 1
-version: 0.1.3
+version: 0.1.4
 requires_hermes: ">=0.23.0"
 license: MIT
 description: Full Feishu/Lark Card JSON 2.0 & CardKit v1 streaming adapter for Hermes Agent
