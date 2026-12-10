@@ -277,7 +277,9 @@ class FeishuCard2Adapter(BasePlatformAdapter):
                 self._on_ws_message,
                 self._on_card_action,
             )
-            self._running = True
+            # Use the base helper so the runtime status (keyed by
+            # ``<profile>:feishu_card2`` under multiplexing) is published too.
+            self._mark_connected()
             logger.info(
                 "[feishu_card2] Connected (domain=%s, bot_open_id=%s)",
                 self._creds.domain,
@@ -290,7 +292,7 @@ class FeishuCard2Adapter(BasePlatformAdapter):
             return False
 
     async def disconnect(self) -> None:
-        self._running = False
+        self._mark_disconnected()
         if self.transport is not None:
             try:
                 self.transport.stop_ws()
