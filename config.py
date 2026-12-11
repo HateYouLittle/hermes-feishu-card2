@@ -31,8 +31,14 @@ ENV_GROUP_ALLOWED_CHATS = "FEISHU_CARD2_GROUP_ALLOWED_CHATS"
 DEFAULT_DOMAIN = "feishu"
 DEFAULT_LANGUAGE = "en"
 SUPPORTED_LANGUAGES = frozenset({"en", "zh"})
+DEFAULT_PANEL_STREAMING_MODE = "fixed-window"
+SUPPORTED_PANEL_STREAMING_MODES = frozenset({"fixed-window", "compact"})
 DEFAULT_THROTTLE_MS = 200
-DEFAULT_THINKING_THROTTLE_MS = 1000
+DEFAULT_THINKING_THROTTLE_MS = 500
+DEFAULT_PANEL_THROTTLE_MS = DEFAULT_THINKING_THROTTLE_MS
+DEFAULT_THINKING_PREVIEW_LINES = 2
+DEFAULT_FIXED_WINDOW_TOOL_SLOTS = 3
+MAX_FIXED_WINDOW_TOOL_SLOTS = 5
 DEFAULT_TOOL_PREVIEW_CHARS = 80
 DEFAULT_TOOL_PREVIEW_MAX_PARAMS = 2
 DEFAULT_TOOL_TIMELINE_MAX_ENTRIES = 0
@@ -119,6 +125,18 @@ def normalize_language(value: Any) -> str:
     return DEFAULT_LANGUAGE
 
 
+def normalize_panel_streaming_mode(value: Any) -> str:
+    """Normalize live panel streaming mode to ``'fixed-window'`` or ``'compact'``."""
+    if value is None or isinstance(value, bool):
+        return DEFAULT_PANEL_STREAMING_MODE
+    token = str(value).strip().lower().replace("_", "-")
+    if token in {"fixed-window", "fixed", "window", "scheme-a", "a"}:
+        return "fixed-window"
+    if token in {"compact", "bar", "status-bar", "scheme-b", "b"}:
+        return "compact"
+    return DEFAULT_PANEL_STREAMING_MODE
+
+
 def normalize_domain(value: Any) -> str:
     """Normalize domain to 'feishu', 'lark', or an explicit HTTPS base URL."""
     token = str(value or DEFAULT_DOMAIN).strip()
@@ -165,6 +183,9 @@ class FeishuCard2BehaviorSettings:
     tool_preview_max_params: int = DEFAULT_TOOL_PREVIEW_MAX_PARAMS
     tool_timeline_max_entries: int = DEFAULT_TOOL_TIMELINE_MAX_ENTRIES
     thinking_max_chars: int = DEFAULT_THINKING_MAX_CHARS
+    panel_streaming_mode: str = DEFAULT_PANEL_STREAMING_MODE
+    panel_throttle_ms: int = DEFAULT_PANEL_THROTTLE_MS
+    thinking_preview_lines: int = DEFAULT_THINKING_PREVIEW_LINES
 
 
 def _extract_extra(config: Any) -> dict[str, Any]:
@@ -235,6 +256,21 @@ def resolve_behavior_settings(
             DEFAULT_THINKING_MAX_CHARS,
             min_value=0,
             max_value=50_000,
+        ),
+        panel_streaming_mode=normalize_panel_streaming_mode(
+            reader("panel_streaming_mode", DEFAULT_PANEL_STREAMING_MODE)
+        ),
+        panel_throttle_ms=parse_int(
+            reader("panel_throttle_ms", DEFAULT_PANEL_THROTTLE_MS),
+            DEFAULT_PANEL_THROTTLE_MS,
+            min_value=100,
+            max_value=5000,
+        ),
+        thinking_preview_lines=parse_int(
+            reader("thinking_preview_lines", DEFAULT_THINKING_PREVIEW_LINES),
+            DEFAULT_THINKING_PREVIEW_LINES,
+            min_value=1,
+            max_value=6,
         ),
     )
 

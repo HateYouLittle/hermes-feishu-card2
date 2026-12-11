@@ -68,6 +68,66 @@ MESSAGES: dict[str, dict[str, str]] = {
         "en": "… {count} earlier calls hidden",
         "zh": "… 已折叠前 {count} 条工具调用",
     },
+    "panel_header_thinking": {
+        "en": "Thinking ({chars} chars)",
+        "zh": "思考中（已生成 {chars} 字）",
+    },
+    "panel_header_tools_one": {
+        "en": "Tools (1 step)",
+        "zh": "工具执行（共 1 步）",
+    },
+    "panel_header_tools": {
+        "en": "Tools ({count} steps)",
+        "zh": "工具执行（共 {count} 步）",
+    },
+    "panel_header_tools_latest": {
+        "en": "Tools ({count} steps · latest {shown})",
+        "zh": "工具执行（共 {count} 步 · 最近 {shown} 条）",
+    },
+    "panel_header_thinking_and_tools_one": {
+        "en": "Thinking & Tools (1 step)",
+        "zh": "思考与工具执行（共 1 步）",
+    },
+    "panel_header_thinking_and_tools": {
+        "en": "Thinking & Tools ({count} steps)",
+        "zh": "思考与工具执行（共 {count} 步）",
+    },
+    "panel_header_thinking_and_tools_latest": {
+        "en": "Thinking & Tools ({count} steps · latest {shown})",
+        "zh": "思考与工具执行（共 {count} 步 · 最近 {shown} 条）",
+    },
+    "panel_header_status_only": {
+        "en": "Progress",
+        "zh": "执行进度",
+    },
+    "compact_bar_thinking": {
+        "en": "⏳ Thinking… ({chars} chars)",
+        "zh": "⏳ 思考中…（已生成 {chars} 字）",
+    },
+    "compact_bar_tool_running": {
+        "en": "⏳ [{step}/{total}] {target}",
+        "zh": "⏳ 工具 [{step}/{total}]：{target}",
+    },
+    "compact_bar_tools_done_one": {
+        "en": "✅ 1 tool completed",
+        "zh": "✅ 已完成 1 个工具调用",
+    },
+    "compact_bar_tools_done": {
+        "en": "✅ {total} tools completed",
+        "zh": "✅ 已完成 {total} 个工具调用",
+    },
+    "compact_bar_tools_error_one": {
+        "en": "⚠️ {done}/{total} tools (1 failed)",
+        "zh": "⚠️ 工具 {done}/{total}（1 项失败）",
+    },
+    "compact_bar_tools_error": {
+        "en": "⚠️ {done}/{total} tools ({errors} failed)",
+        "zh": "⚠️ 工具 {done}/{total}（{errors} 项失败）",
+    },
+    "compact_bar_with_thinking": {
+        "en": "{base} · Thinking ({chars} chars)",
+        "zh": "{base} · 思考中（{chars} 字）",
+    },
     "heartbeat_min_markers": {
         "en": " min",
         "zh": "分钟|分鐘",

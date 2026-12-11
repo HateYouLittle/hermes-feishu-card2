@@ -38,7 +38,12 @@ from hermes_feishu_card2.card_builder import (  # noqa: E402
     build_clarify_card,
     build_clarify_resolved_card,
     build_clarify_retired_card,
+    build_compact_status_div,
     build_cron_card,
+    build_fixed_window_panel_element,
+    build_live_notice_div,
+    build_live_thinking_div,
+    build_live_tool_div,
     build_model_picker_card,
     build_picker_resolved_card,
     build_settings_payload,
@@ -51,8 +56,10 @@ from hermes_feishu_card2.config import (  # noqa: E402
     MAX_CARD_BYTES,
     MAX_CARD_ELEMENTS,
     normalize_language,
+    normalize_panel_streaming_mode,
     resolve_behavior_settings,
 )
+from hermes_feishu_card2.i18n import t  # noqa: E402
 from hermes_feishu_card2.setup_wizard import interactive_setup  # noqa: E402
 from hermes_feishu_card2.standalone import standalone_send  # noqa: E402
 from hermes_feishu_card2.transport import FeishuApiResult  # noqa: E402
@@ -158,7 +165,15 @@ class TestI18nAndLanguageSettings(unittest.IsolatedAsyncioTestCase):
         self.assertIn("language:", text)
         self.assertIn('default: "en"', text)
         self.assertIn("type: str", text)
-        for key in ("tool_preview_chars:", "tool_preview_max_params:", "tool_timeline_max_entries:", "thinking_max_chars:"):
+        for key in (
+            "tool_preview_chars:",
+            "tool_preview_max_params:",
+            "tool_timeline_max_entries:",
+            "thinking_max_chars:",
+            "panel_streaming_mode:",
+            "panel_throttle_ms:",
+            "thinking_preview_lines:",
+        ):
             self.assertIn(key, text)
 
     def test_normalize_language_and_behavior_settings(self) -> None:
@@ -183,6 +198,18 @@ class TestI18nAndLanguageSettings(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(default_settings.tool_preview_max_params, 2)
         self.assertEqual(default_settings.tool_timeline_max_entries, 0)
         self.assertEqual(default_settings.thinking_max_chars, 0)
+        self.assertEqual(default_settings.panel_streaming_mode, "fixed-window")
+        self.assertEqual(default_settings.panel_throttle_ms, 500)
+        self.assertEqual(default_settings.thinking_preview_lines, 2)
+
+        self.assertEqual(normalize_panel_streaming_mode(None), "fixed-window")
+        self.assertEqual(normalize_panel_streaming_mode(True), "fixed-window")
+        self.assertEqual(normalize_panel_streaming_mode("FIXED_WINDOW"), "fixed-window")
+        self.assertEqual(normalize_panel_streaming_mode("scheme-a"), "fixed-window")
+        self.assertEqual(normalize_panel_streaming_mode("compact"), "compact")
+        self.assertEqual(normalize_panel_streaming_mode("status_bar"), "compact")
+        self.assertEqual(normalize_panel_streaming_mode("scheme-b"), "compact")
+        self.assertEqual(normalize_panel_streaming_mode("unknown"), "fixed-window")
 
         custom_panel = resolve_behavior_settings(
             lambda k, d=None: {
@@ -190,12 +217,18 @@ class TestI18nAndLanguageSettings(unittest.IsolatedAsyncioTestCase):
                 "tool_preview_max_params": 6,
                 "tool_timeline_max_entries": 5,
                 "thinking_max_chars": 1500,
+                "panel_streaming_mode": "compact",
+                "panel_throttle_ms": 800,
+                "thinking_preview_lines": 4,
             }.get(k, d)
         )
         self.assertEqual(custom_panel.tool_preview_chars, 0)
         self.assertEqual(custom_panel.tool_preview_max_params, 6)
         self.assertEqual(custom_panel.tool_timeline_max_entries, 5)
         self.assertEqual(custom_panel.thinking_max_chars, 1500)
+        self.assertEqual(custom_panel.panel_streaming_mode, "compact")
+        self.assertEqual(custom_panel.panel_throttle_ms, 800)
+        self.assertEqual(custom_panel.thinking_preview_lines, 4)
 
         invalid_panel = resolve_behavior_settings(
             lambda k, d=None: {
@@ -203,12 +236,21 @@ class TestI18nAndLanguageSettings(unittest.IsolatedAsyncioTestCase):
                 "tool_preview_max_params": "bad",
                 "tool_timeline_max_entries": 9999,
                 "thinking_max_chars": 999_999,
+                "panel_streaming_mode": "invalid-mode",
+                "panel_throttle_ms": 10,
+                "thinking_preview_lines": 99,
             }.get(k, d)
         )
         self.assertEqual(invalid_panel.tool_preview_chars, 0)
         self.assertEqual(invalid_panel.tool_preview_max_params, 2)
         self.assertEqual(invalid_panel.tool_timeline_max_entries, 500)
         self.assertEqual(invalid_panel.thinking_max_chars, 50_000)
+        self.assertEqual(invalid_panel.panel_streaming_mode, "fixed-window")
+        self.assertEqual(invalid_panel.panel_throttle_ms, 100)
+        self.assertEqual(invalid_panel.thinking_preview_lines, 6)
+
+        over_throttle = resolve_behavior_settings(lambda k, d=None: 99_999 if k == "panel_throttle_ms" else d)
+        self.assertEqual(over_throttle.panel_throttle_ms, 5000)
 
         zh_settings = resolve_behavior_settings(lambda k, d=None: "zh_CN" if k == "language" else d)
         self.assertEqual(zh_settings.language, "zh")
@@ -222,9 +264,18 @@ class TestI18nAndLanguageSettings(unittest.IsolatedAsyncioTestCase):
         cards = [
             build_streaming_card(),
             build_thinking_panel_element(thinking_text="Step 1", tools_text="- ✅ `read_file`"),
+            build_fixed_window_panel_element(
+                thinking_preview="Step 1",
+                tool_lines=["⏳ `read_file` · `config.py`"],
+                notice_text="Working",
+            ),
+            build_compact_status_div("Thinking..."),
+            build_live_thinking_div("Step 1"),
+            build_live_tool_div(0, "⏳ `ls`"),
+            build_live_notice_div("Working"),
             build_settings_payload(streaming_mode=False, summary=""),
             build_cron_card("", "All checks green", status="success", timestamp="2026-12-03 08:00:00"),
-            build_approval_card("echo 1\necho 2", "Demo", session_key="s1"),
+            apr := build_approval_card("echo 1\necho 2", "Demo", session_key="s1"),
             build_approval_resolved_card("echo 1", "Allow Once", "ou_1"),
             build_clarify_card("c1", "", ["A", "B"], multi_select=False),
             build_clarify_card("c2", "Pick", ["A", "B"], multi_select=True),
@@ -236,8 +287,28 @@ class TestI18nAndLanguageSettings(unittest.IsolatedAsyncioTestCase):
         ]
         for card in cards:
             _assert_no_cjk(self, card)
+        self.assertTrue(cards[0]["config"].get("update_multi"))
 
-        apr = cards[4]
+        en_i18n_samples = [
+            t("panel_header_thinking", "en", chars=42),
+            t("panel_header_tools_one", "en"),
+            t("panel_header_tools", "en", count=4),
+            t("panel_header_tools_latest", "en", count=6, shown=3),
+            t("panel_header_thinking_and_tools_one", "en"),
+            t("panel_header_thinking_and_tools", "en", count=4),
+            t("panel_header_thinking_and_tools_latest", "en", count=6, shown=3),
+            t("panel_header_status_only", "en"),
+            t("compact_bar_thinking", "en", chars=42),
+            t("compact_bar_tool_running", "en", step=1, total=3, target="`terminal`"),
+            t("compact_bar_tools_done_one", "en"),
+            t("compact_bar_tools_done", "en", total=3),
+            t("compact_bar_tools_error_one", "en", done=2, total=3),
+            t("compact_bar_tools_error", "en", done=3, total=5, errors=2),
+            t("compact_bar_with_thinking", "en", base="1 tool", chars=12),
+        ]
+        for s in en_i18n_samples:
+            _assert_no_cjk(self, s)
+
         btn_labels = [col["elements"][0]["text"]["content"] for col in apr["body"]["elements"][1]["columns"]]
         self.assertEqual(btn_labels, ["Allow Once", "Allow Session", "Always Allow", "Deny"])
 

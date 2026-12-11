@@ -67,17 +67,24 @@ Customize how much thinking text and tool execution detail are displayed inside 
 | --- | --- | --- |
 | `tool_preview_chars` | `80` | Max characters per tool preview line (`0` = no per-line limit) |
 | `tool_preview_max_params` | `2` | Fallback args shown when no primary key matches (`0` = show all) |
-| `tool_timeline_max_entries` | `0` | Max recent tool calls shown; older calls fold into one top summary line (`0` = all within budget) |
-| `thinking_max_chars` | `0` | Max characters of reasoning kept in a steady tail window (`0` = no char cap) |
+| `tool_timeline_max_entries` | `0` | Max recent tool calls kept in the **finalized** panel; older calls fold into one top summary line (`0` = all within budget; `fixed-window` live preview shows `3` or `min(value, 5)` slots) |
+| `thinking_max_chars` | `0` | Max characters of reasoning kept in the **finalized** panel (`0` = no char cap; also caps live preview when smaller) |
+| `panel_streaming_mode` | `fixed-window` | Live panel anti-jitter mode: `fixed-window` (height-locked preview inside collapsible panel) or `compact` (1-line live status bar expanded on finish) |
+| `panel_throttle_ms` | `500` | Minimum interval in ms between live updates to the thinking/tool panel or compact bar (`100`–`5000`) |
+| `thinking_preview_lines` | `2` | Maximum lines clamped for live reasoning preview inside the `fixed-window` panel (`1`–`6`) |
 
 ```bash
 hermes config set plugins.entries.feishu-card2.settings.tool_preview_chars 80
 hermes config set plugins.entries.feishu-card2.settings.tool_preview_max_params 2
 hermes config set plugins.entries.feishu-card2.settings.tool_timeline_max_entries 0
 hermes config set plugins.entries.feishu-card2.settings.thinking_max_chars 0
+hermes config set plugins.entries.feishu-card2.settings.panel_streaming_mode fixed-window   # or "compact"
+hermes config set plugins.entries.feishu-card2.settings.panel_throttle_ms 500
+hermes config set plugins.entries.feishu-card2.settings.thinking_preview_lines 2
 ```
 
 > Notes:
+> - **Anti-jitter live modes**: `fixed-window` (default) locks height via single-line tool `div`s and a `plain_text` reasoning `div` (`lines=N`) updated atomically with `batch_update`, then swaps in the full Markdown collapsed panel after `streaming_mode=false`; `compact` streams via a 1-line status bar and expands atomically into the collapsed full panel once finished.
 > - A combined **12 KB UTF-8 panel budget** always guards against Feishu's 30 KB card limit: when exceeded, oldest tool entries fold into a single top summary line (`… N earlier calls hidden`), and a single oversized entry is clipped last.
 > - To stream model reasoning deltas into the thinking panel, also enable:
 >   `hermes config set plugins.stream_reasoning_deltas true`
@@ -175,11 +182,16 @@ hermes config set plugins.entries.feishu-card2.settings.require_mention_in_group
 hermes config set plugins.entries.feishu-card2.settings.language zh   # 可选："en"（默认）或 "zh"（简体中文）
 hermes config set plugins.entries.feishu-card2.settings.tool_preview_chars 80       # 每条工具预览最大字符数（0 = 不限）
 hermes config set plugins.entries.feishu-card2.settings.tool_preview_max_params 2   # 无主参数时最多展示几个参数（0 = 全部）
-hermes config set plugins.entries.feishu-card2.settings.tool_timeline_max_entries 0 # 面板最多保留最新几次工具调用（0 = 不限条数，受 12 KB 预算兜底）
-hermes config set plugins.entries.feishu-card2.settings.thinking_max_chars 0        # 思考文本保留最大字符数（0 = 不按字数截断，受 12 KB 预算兜底）
+hermes config set plugins.entries.feishu-card2.settings.tool_timeline_max_entries 0 # 定稿折叠面板最多保留最新几次工具调用（0 = 全量归档受 12 KB 预算兜底；fixed-window 流式期默认 3 槽或 min(值, 5)）
+hermes config set plugins.entries.feishu-card2.settings.thinking_max_chars 0        # 定稿折叠面板思考保留最大字符数（0 = 全量归档受 12 KB 预算兜底；小于实时预览预算时同步收窄）
+hermes config set plugins.entries.feishu-card2.settings.panel_streaming_mode fixed-window # 流式面板防跳动模式："fixed-window"（默认，定高预览窗）或 "compact"（单行状态条，完成后展开面板）
+hermes config set plugins.entries.feishu-card2.settings.panel_throttle_ms 500       # 流式思考/工具面板或状态条更新最小节流间隔（毫秒，100–5000）
+hermes config set plugins.entries.feishu-card2.settings.thinking_preview_lines 2    # fixed-window 模式下思考预览最大锁死行数（1–6）
 ```
 
-> 若要在思考折叠区中实时接收模型推理增量，请确认宿主配置开启：
+> 说明：
+> - **防跳动双模式**：`fixed-window`（默认）在流式期使用定高 `div` 预览与单行工具槽位并通过 `batch_update` 原子刷新，`compact` 则以单行状态条播报；两者均在关流（`streaming_mode=false`）后再切换为折叠态完整 Markdown 面板，兼顾流式零抖动与定稿完整复盘。
+> - 若要在思考折叠区中实时接收模型推理增量，请确认宿主配置开启：
 > ```bash
 > hermes config set plugins.stream_reasoning_deltas true
 > ```

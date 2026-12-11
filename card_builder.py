@@ -17,10 +17,96 @@ from .i18n import get_approval_choice_label, t
 EL_STATUS_PLACEHOLDER = validate_element_id("status_placeholder")
 EL_THINKING_PANEL = validate_element_id("thinking_panel")
 EL_THINKING_MD = validate_element_id("thinking_md")
+EL_THINKING_DIV = validate_element_id("think_div")
 EL_PANEL_DIVIDER = validate_element_id("panel_divider")
 EL_TOOLS_MD = validate_element_id("tools_md")
+EL_PANEL_NOTICE = validate_element_id("panel_notice")
 EL_MD_BODY = validate_element_id("md_body")
 EL_FOOTER_NOTE = validate_element_id("footer_note")
+
+
+def tool_slot_id(index: int) -> str:
+    """Return validated element ID ``tool_0``, ``tool_1``, ... for fixed-window tool slots."""
+    return validate_element_id(f"tool_{index}")
+
+
+def build_panel_header(title: str) -> dict[str, Any]:
+    """Build ``collapsible_panel`` header dict preserving collapse chevron styling."""
+    return {
+        "title": {"tag": "plain_text", "content": (title or " ")[:60]},
+        "vertical_align": "center",
+        "icon": {
+            "tag": "standard_icon",
+            "token": "down-small-ccm_outlined",
+            "size": "16px 16px",
+        },
+        "icon_position": "right",
+        "icon_expanded_angle": -180,
+    }
+
+
+def build_compact_status_div(
+    content: str,
+    *,
+    element_id: str = EL_STATUS_PLACEHOLDER,
+) -> dict[str, Any]:
+    """Build a single-line height-locked live status bar element (Scheme B / initial placeholder)."""
+    return {
+        "tag": "div",
+        "element_id": validate_element_id(element_id),
+        "text": {
+            "tag": "lark_md",
+            "content": content.strip() or " ",
+            "text_size": "notation",
+            "text_color": "grey",
+            "lines": 1,
+        },
+    }
+
+
+def build_live_thinking_div(content: str, *, lines: int = 2) -> dict[str, Any]:
+    """Build a height-locked ``plain_text`` preview block for live reasoning in fixed-window mode."""
+    clamped_lines = max(1, min(6, int(lines)))
+    return {
+        "tag": "div",
+        "element_id": EL_THINKING_DIV,
+        "text": {
+            "tag": "plain_text",
+            "content": content.strip() or " ",
+            "text_size": "notation",
+            "text_color": "grey",
+            "lines": clamped_lines,
+        },
+    }
+
+
+def build_live_tool_div(index: int, content: str) -> dict[str, Any]:
+    """Build a single-line height-locked live tool slot row for fixed-window mode."""
+    return {
+        "tag": "div",
+        "element_id": tool_slot_id(index),
+        "text": {
+            "tag": "lark_md",
+            "content": content.strip() or " ",
+            "text_size": "notation",
+            "lines": 1,
+        },
+    }
+
+
+def build_live_notice_div(content: str) -> dict[str, Any]:
+    """Build a single-line height-locked notice row inside the fixed-window panel."""
+    return {
+        "tag": "div",
+        "element_id": EL_PANEL_NOTICE,
+        "text": {
+            "tag": "lark_md",
+            "content": content.strip() or " ",
+            "text_size": "notation",
+            "text_color": "grey",
+            "lines": 1,
+        },
+    }
 
 
 def build_streaming_card(
@@ -42,11 +128,7 @@ def build_streaming_card(
     resolved_status = status_text if status_text else t("stream_status_thinking", lang)
     resolved_summary = (summary_text or t("stream_summary_generating", lang)).strip()[:60]
     elements: list[dict[str, Any]] = [
-        {
-            "tag": "markdown",
-            "element_id": EL_STATUS_PLACEHOLDER,
-            "content": f"<font color='grey'>{resolved_status}</font>",
-        },
+        build_compact_status_div(resolved_status, element_id=EL_STATUS_PLACEHOLDER),
         {
             "tag": "markdown",
             "element_id": EL_MD_BODY,
@@ -57,6 +139,7 @@ def build_streaming_card(
         "schema": "2.0",
         "config": {
             "width_mode": "fill",
+            "update_multi": True,
             "streaming_mode": True,
             "streaming_config": {
                 "print_frequency_ms": {"default": max(20, int(print_frequency_ms))},
@@ -148,17 +231,58 @@ def build_thinking_panel_element(
         "element_id": EL_THINKING_PANEL,
         "expanded": expanded,
         "vertical_spacing": "8px",
-        "header": {
-            "title": {"tag": "plain_text", "content": resolved_title[:60]},
-            "vertical_align": "center",
-            "icon": {
-                "tag": "standard_icon",
-                "token": "down-small-ccm_outlined",
-                "size": "16px 16px",
-            },
-            "icon_position": "right",
-            "icon_expanded_angle": -180,
-        },
+        "header": build_panel_header(resolved_title),
+        "border": {"color": "grey", "corner_radius": "5px"},
+        "padding": "8px",
+        "elements": inner_elements,
+    }
+
+
+def build_fixed_window_panel_element(
+    *,
+    thinking_preview: str = "",
+    tool_lines: Optional[list[str]] = None,
+    notice_text: str = "",
+    thinking_lines: int = 2,
+    expanded: bool = True,
+    title: Optional[str] = None,
+    lang: Optional[str] = None,
+) -> dict[str, Any]:
+    """Build a height-locked ``collapsible_panel`` for live streaming (Scheme A)."""
+    clean_thinking = thinking_preview.strip()
+    clean_tools = [line.strip() for line in (tool_lines or []) if line and line.strip()]
+    clean_notice = notice_text.strip()
+
+    inner_elements: list[dict[str, Any]] = []
+    if clean_thinking:
+        inner_elements.append(build_live_thinking_div(clean_thinking, lines=thinking_lines))
+    if clean_thinking and (clean_tools or clean_notice):
+        inner_elements.append({"tag": "hr", "element_id": EL_PANEL_DIVIDER})
+    for idx, line in enumerate(clean_tools):
+        inner_elements.append(build_live_tool_div(idx, line))
+    if clean_notice:
+        inner_elements.append(build_live_notice_div(clean_notice))
+
+    if not inner_elements:
+        inner_elements.append(build_compact_status_div(" ", element_id=tool_slot_id(0)))
+
+    if title:
+        resolved_title = title
+    elif clean_thinking and clean_tools:
+        resolved_title = t("panel_title_thinking_and_tools", lang)
+    elif clean_tools:
+        resolved_title = t("panel_title_tools", lang)
+    elif clean_thinking:
+        resolved_title = t("panel_title_thinking", lang)
+    else:
+        resolved_title = t("panel_header_status_only", lang)
+
+    return {
+        "tag": "collapsible_panel",
+        "element_id": EL_THINKING_PANEL,
+        "expanded": expanded,
+        "vertical_spacing": "4px",
+        "header": build_panel_header(resolved_title),
         "border": {"color": "grey", "corner_radius": "5px"},
         "padding": "8px",
         "elements": inner_elements,

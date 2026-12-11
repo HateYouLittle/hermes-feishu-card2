@@ -79,6 +79,17 @@ class FakeCardKitTransport:
         if uri == "/open-apis/cardkit/v1/cards/:card_id/elements" and method == "POST":
             return FeishuApiResult(ok=True, code=0)
 
+        if uri == "/open-apis/cardkit/v1/cards/:card_id/batch_update" and method == "POST":
+            if not isinstance(body, dict) or "sequence" not in body or "actions" not in body:
+                return FeishuApiResult(ok=False, code=9499, msg="Missing required parameter: Sequence/Actions")
+            try:
+                actions = json.loads(body["actions"])
+            except Exception:
+                return FeishuApiResult(ok=False, code=9499, msg="Invalid JSON actions")
+            if not isinstance(actions, list):
+                return FeishuApiResult(ok=False, code=9499, msg="Actions must be a JSON list")
+            return FeishuApiResult(ok=True, code=0)
+
         if uri == "/open-apis/cardkit/v1/cards/:card_id/elements/:element_id" and method == "DELETE":
             # Verify sequence is in Request Body (otherwise real API throws ErrCode 9499)
             if not isinstance(body, dict) or "sequence" not in body or queries:
@@ -273,25 +284,49 @@ class TestCardStreamEngine(unittest.IsolatedAsyncioTestCase):
         inserted = json.loads(post_elements[0]["body"]["elements"])[0]
         raw_inserted = json.dumps(inserted, ensure_ascii=False)
         self.assertNotIn("思考中", raw_inserted)
-        self.assertEqual(inserted["header"]["title"]["content"], "Tool Execution")
+        self.assertEqual(inserted["header"]["title"]["content"], "Tools (1 step)")
+        self.assertEqual(inserted["elements"][0]["element_id"], "tool_0")
         self.assertIn("hermes update --check", raw_inserted)
 
-        patches = [
-            c for c in tr.calls
-            if c.get("method") == "PATCH"
-            and c.get("uri") == "/open-apis/cardkit/v1/cards/:card_id/elements/:element_id"
-            and c["paths"]["element_id"] == "tools_md"
-        ]
+        batch_calls = [c for c in tr.calls if c.get("uri") == "/open-apis/cardkit/v1/cards/:card_id/batch_update"]
+        self.assertGreaterEqual(len(batch_calls), 1)
+        all_actions = [act for bc in batch_calls for act in json.loads(bc["body"]["actions"])]
         self.assertTrue(
             any(
-                "✅" in json.loads(p["body"]["partial_element"]).get("content", "")
-                and "hermes update --check" in json.loads(p["body"]["partial_element"]).get("content", "")
-                for p in patches
+                act.get("action") == "partial_update_element"
+                and act["params"].get("element_id") == "tool_0"
+                and "✅" in act["params"]["partial_element"]["text"]["content"]
+                and "hermes update --check" in act["params"]["partial_element"]["text"]["content"]
+                for act in all_actions
             )
         )
 
-        # Reasoning arriving after tools upgrades the panel via PUT .../elements/thinking_panel
+        # Reasoning arriving after tools updates live fixed-window panel atomically via batch_update
         await session.append_thinking_delta("Need to verify installed version.")
+        latest_actions = json.loads(
+            [c for c in tr.calls if c.get("uri") == "/open-apis/cardkit/v1/cards/:card_id/batch_update"][-1]["body"]["actions"]
+        )
+        self.assertTrue(
+            any(
+                act.get("action") == "add_elements"
+                and act["params"].get("type") == "insert_before"
+                and act["params"].get("target_element_id") == "tool_0"
+                and [el.get("element_id") for el in act["params"].get("elements", [])] == ["think_div", "panel_divider"]
+                for act in latest_actions
+            )
+        )
+        self.assertTrue(
+            any(
+                act.get("action") == "partial_update_element"
+                and act["params"].get("element_id") == "thinking_panel"
+                and act["params"]["partial_element"]["header"]["title"]["content"] == "Thinking & Tools (1 step)"
+                and act["params"]["partial_element"]["header"]["icon"]["token"] == "down-small-ccm_outlined"
+                for act in latest_actions
+            )
+        )
+
+        # Finalize replaces live preview with full Markdown panel AFTER closing streaming_mode
+        await session.handle_frame("Done.", finalize=True)
         put_elems = [
             c for c in tr.calls
             if c.get("method") == "PUT"
@@ -300,6 +335,8 @@ class TestCardStreamEngine(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(put_elems), 1)
         upgraded = json.loads(put_elems[0]["body"]["element"])
         self.assertEqual(upgraded["header"]["title"]["content"], "Thinking & Tool Execution")
+        self.assertFalse(upgraded["expanded"])
+        self.assertEqual([sub.get("element_id") for sub in upgraded["elements"]], ["thinking_md", "panel_divider", "tools_md"])
 
     async def test_interim_progress_overlay_and_cursor_suppressed_until_prose(self) -> None:
         tr = FakeCardKitTransport()
@@ -585,12 +622,17 @@ class TestTurnIsolationAndAdapterStreaming(unittest.IsolatedAsyncioTestCase):
         panel = json.loads(post_elems[0]["body"]["elements"])[0]
         self.assertEqual(panel["element_id"], "thinking_panel")
         self.assertTrue(panel["expanded"])
-        self.assertEqual(panel["header"]["title"]["content"], "Thinking Process")
+        self.assertEqual(panel["header"]["title"]["content"], "Thinking (19 chars)")
         self.assertEqual(panel["header"]["icon"]["token"], "down-small-ccm_outlined")
 
         await sess.handle_frame("Final answer.", finalize=True)
 
-        # Finalize must close streaming settings FIRST, then PATCH thinking_panel expanded=false
+        # Finalize must close streaming settings FIRST, then PUT full Markdown panel + PATCH expanded=false
+        put_elems = [
+            (idx, c) for idx, c in enumerate(tr.calls)
+            if c.get("method") == "PUT"
+            and c.get("uri") == "/open-apis/cardkit/v1/cards/:card_id/elements/:element_id"
+        ]
         elem_patches = [
             (idx, c) for idx, c in enumerate(tr.calls)
             if c.get("method") == "PATCH"
@@ -601,10 +643,16 @@ class TestTurnIsolationAndAdapterStreaming(unittest.IsolatedAsyncioTestCase):
             if c.get("method") == "PATCH"
             and c.get("uri") == "/open-apis/cardkit/v1/cards/:card_id/settings"
         ]
+        self.assertEqual(len(put_elems), 1)
+        put_idx, put_call = put_elems[0]
+        final_panel = json.loads(put_call["body"]["element"])
+        self.assertEqual(final_panel["header"]["title"]["content"], "Thinking Process")
+        self.assertEqual(final_panel["elements"][0]["content"], "Step 1: check logs. Step 2: verify.")
         self.assertEqual(len(elem_patches), 1)
         patch_idx, patch_call = elem_patches[0]
         self.assertEqual(patch_call["paths"]["element_id"], "thinking_panel")
         self.assertEqual(json.loads(patch_call["body"]["partial_element"]), {"expanded": False})
+        self.assertGreater(put_idx, settings_patches[-1][0])
         self.assertGreater(patch_idx, settings_patches[-1][0])
 
     async def test_configurable_tool_preview_thinking_cap_and_panel_budget(self) -> None:
@@ -840,22 +888,53 @@ class TestTurnIsolationAndAdapterStreaming(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(body_puts, [])
 
             def _latest_tools_text() -> str:
-                latest = ""
+                tracked: dict[str, str] = {}
+
+                def _record_el(sub: dict[str, Any]) -> None:
+                    eid = sub.get("element_id") or ""
+                    if eid == "tools_md":
+                        tracked[eid] = sub.get("content", "")
+                    elif eid == "panel_notice" or eid.startswith("tool_"):
+                        text_obj = sub.get("text")
+                        if isinstance(text_obj, dict):
+                            tracked[eid] = text_obj.get("content", "")
+                        elif "content" in sub:
+                            tracked[eid] = sub.get("content", "")
+
                 for call in tr.calls:
                     uri = call.get("uri")
                     if uri == "/open-apis/cardkit/v1/cards/:card_id/elements":
                         elems = json.loads(call["body"]["elements"])
                         for el in elems:
                             for sub in el.get("elements", []):
-                                if sub.get("element_id") == "tools_md":
-                                    latest = sub.get("content", "")
+                                _record_el(sub)
+                    elif uri == "/open-apis/cardkit/v1/cards/:card_id/batch_update":
+                        for act in json.loads(call["body"]["actions"]):
+                            kind = act.get("action")
+                            params = act.get("params") or {}
+                            if kind == "add_elements":
+                                for sub in params.get("elements", []):
+                                    _record_el(sub)
+                            elif kind == "partial_update_element":
+                                eid = params.get("element_id") or ""
+                                partial = params.get("partial_element") or {}
+                                if eid == "panel_notice" or eid.startswith("tool_"):
+                                    text_obj = partial.get("text")
+                                    if isinstance(text_obj, dict):
+                                        tracked[eid] = text_obj.get("content", "")
+                            elif kind == "delete_elements":
+                                for eid in params.get("element_ids", []):
+                                    if eid == "thinking_panel":
+                                        tracked.clear()
+                                    else:
+                                        tracked.pop(eid, None)
                     elif uri == "/open-apis/cardkit/v1/cards/:card_id/elements/:element_id" and call.get("method") == "PUT":
+                        tracked.clear()
                         el = json.loads(call["body"]["element"])
                         for sub in el.get("elements", []):
-                            if sub.get("element_id") == "tools_md":
-                                latest = sub.get("content", "")
+                            _record_el(sub)
                     elif uri == "/open-apis/cardkit/v1/cards/:card_id/elements/:element_id/content" and call["paths"]["element_id"] == "tools_md":
-                        latest = call["body"]["content"]
+                        tracked["tools_md"] = call["body"]["content"]
                     elif (
                         uri == "/open-apis/cardkit/v1/cards/:card_id/elements/:element_id"
                         and call.get("method") == "PATCH"
@@ -863,8 +942,8 @@ class TestTurnIsolationAndAdapterStreaming(unittest.IsolatedAsyncioTestCase):
                     ):
                         partial = json.loads(call["body"]["partial_element"])
                         if "content" in partial:
-                            latest = partial["content"]
-                return latest
+                            tracked["tools_md"] = partial["content"]
+                return "\n".join(v for v in tracked.values() if v)
 
             self.assertIn("等待审批中", _latest_tools_text())
 
@@ -1020,6 +1099,13 @@ class TestTurnIsolationAndAdapterStreaming(unittest.IsolatedAsyncioTestCase):
                     for sub in el.get("elements", []):
                         if sub.get("element_id") == "thinking_md":
                             thinking_contents.append(sub.get("content", ""))
+                        elif sub.get("element_id") == "think_div":
+                            thinking_contents.append((sub.get("text") or {}).get("content", ""))
+            elif uri == "/open-apis/cardkit/v1/cards/:card_id/elements/:element_id" and call.get("method") == "PUT":
+                el = json.loads(call["body"]["element"])
+                for sub in el.get("elements", []):
+                    if sub.get("element_id") == "thinking_md":
+                        thinking_contents.append(sub.get("content", ""))
             elif uri == "/open-apis/cardkit/v1/cards/:card_id/elements/:element_id/content" and call["paths"]["element_id"] == "thinking_md":
                 thinking_contents.append(call["body"]["content"])
         self.assertIn("First thought. Second thought.", thinking_contents)
@@ -1111,6 +1197,36 @@ class TestTurnIsolationAndAdapterStreaming(unittest.IsolatedAsyncioTestCase):
         capped_b = _apply_thinking_cap(text_with_early_nl + "C", 120)
         self.assertEqual(len(capped_b), 120)
 
+        # Verify _update_panel_markdown_element uses PUT on pure append and PATCH on non-prefix rewrite
+        tr_helper = FakeCardKitTransport()
+        helper_sess = CardStreamSession(
+            transport=tr_helper,
+            chat_id="oc_think_helper",
+            throttle_ms=0,
+            thinking_throttle_ms=0,
+            qps_limit=1000.0,
+        )
+        helper_sess.card_id = "7300_helper"
+        await helper_sess._update_panel_markdown_element("thinking_md", "Step 1 ", "Step 1 analyze.")
+        await helper_sess._update_panel_markdown_element("thinking_md", "Step 1 analyze.", "… rewrite tail")
+        helper_puts = [
+            c for c in tr_helper.calls
+            if c.get("method") == "PUT"
+            and c.get("uri") == "/open-apis/cardkit/v1/cards/:card_id/elements/:element_id/content"
+            and c["paths"]["element_id"] == "thinking_md"
+        ]
+        helper_patches = [
+            c for c in tr_helper.calls
+            if c.get("method") == "PATCH"
+            and c.get("uri") == "/open-apis/cardkit/v1/cards/:card_id/elements/:element_id"
+            and c["paths"]["element_id"] == "thinking_md"
+        ]
+        self.assertEqual(len(helper_puts), 1)
+        self.assertEqual(helper_puts[0]["body"]["content"], "Step 1 analyze.")
+        self.assertEqual(len(helper_patches), 1)
+        self.assertEqual(json.loads(helper_patches[0]["body"]["partial_element"])["content"], "… rewrite tail")
+
+        # Verify live fixed-window updates cap think_div via batch_update and finalize puts capped thinking_md
         tr = FakeCardKitTransport()
         session = CardStreamSession(
             transport=tr,
@@ -1121,40 +1237,31 @@ class TestTurnIsolationAndAdapterStreaming(unittest.IsolatedAsyncioTestCase):
             thinking_max_chars=30,
         )
         await session.handle_frame("", finalize=False)
-        # First delta inserts the panel with initial thinking text
         await session.append_thinking_delta("Step 1 ")
-        # Second delta stays within 30 chars (pure prefix append) -> streaming PUT .../content
         await session.append_thinking_delta("analyze.")
-        thinking_puts = [
-            c for c in tr.calls
-            if c.get("method") == "PUT"
-            and c.get("uri") == "/open-apis/cardkit/v1/cards/:card_id/elements/:element_id/content"
-            and c["paths"]["element_id"] == "thinking_md"
-        ]
-        self.assertEqual(len(thinking_puts), 1)
-        self.assertEqual(thinking_puts[0]["body"]["content"], "Step 1 analyze.")
-
-        # Third delta pushes beyond 30 chars (non-prefix head trim) -> silent PATCH .../elements/thinking_md
         await session.append_thinking_delta(" Checking logs and verification details now.")
-        thinking_patches = [
-            c for c in tr.calls
-            if c.get("method") == "PATCH"
-            and c.get("uri") == "/open-apis/cardkit/v1/cards/:card_id/elements/:element_id"
-            and c["paths"]["element_id"] == "thinking_md"
+
+        think_div_updates = [
+            act["params"]["partial_element"]["text"]["content"]
+            for c in tr.calls
+            if c.get("uri") == "/open-apis/cardkit/v1/cards/:card_id/batch_update"
+            for act in json.loads(c["body"]["actions"])
+            if act.get("action") == "partial_update_element" and act["params"].get("element_id") == "think_div"
         ]
-        self.assertEqual(len(thinking_patches), 1)
-        patched_text = json.loads(thinking_patches[0]["body"]["partial_element"])["content"]
-        self.assertLessEqual(len(patched_text), 30)
-        self.assertTrue(patched_text.startswith("…"))
-        self.assertEqual(
-            len([
-                c for c in tr.calls
-                if c.get("method") == "PUT"
-                and c.get("uri") == "/open-apis/cardkit/v1/cards/:card_id/elements/:element_id/content"
-                and c["paths"]["element_id"] == "thinking_md"
-            ]),
-            1,
-        )
+        self.assertGreaterEqual(len(think_div_updates), 2)
+        self.assertEqual(think_div_updates[0], "Step 1 analyze.")
+        self.assertLessEqual(len(think_div_updates[-1]), 30)
+        self.assertTrue(think_div_updates[-1].startswith("…"))
+
+        await session.handle_frame("Done.", finalize=True)
+        final_put = [
+            c for c in tr.calls
+            if c.get("method") == "PUT" and c.get("uri") == "/open-apis/cardkit/v1/cards/:card_id/elements/:element_id"
+        ][-1]
+        final_panel = json.loads(final_put["body"]["element"])
+        final_thinking = final_panel["elements"][0]["content"]
+        self.assertLessEqual(len(final_thinking), 30)
+        self.assertTrue(final_thinking.startswith("…"))
 
     async def test_tool_timeline_max_entries_rolls_one_line_at_a_time_via_patch(self) -> None:
         tr = FakeCardKitTransport()
@@ -1171,40 +1278,263 @@ class TestTurnIsolationAndAdapterStreaming(unittest.IsolatedAsyncioTestCase):
             await session.record_tool_start("terminal", {"command": f"cmd_{i}"})
             await session.record_tool_end("terminal")
 
-        tools_updates: list[str] = []
+        # Live fixed-window mode must never create a 4th slot (tool_3) and rolls via batch_update
+        live_slots: dict[str, str] = {}
+        latest_header = ""
         for c in tr.calls:
             uri = c.get("uri") or ""
-            paths = c.get("paths") or {}
             if c.get("method") == "POST" and uri == "/open-apis/cardkit/v1/cards/:card_id/elements":
                 for el in json.loads(c["body"]["elements"]):
+                    latest_header = el["header"]["title"]["content"]
                     for sub in el.get("elements", []):
-                        if sub.get("element_id") == "tools_md":
-                            tools_updates.append(sub.get("content", ""))
-            elif paths.get("element_id") == "tools_md" and c.get("method") == "PUT" and uri.endswith("/content"):
-                tools_updates.append(c["body"]["content"])
-            elif paths.get("element_id") == "tools_md" and c.get("method") == "PATCH" and uri.endswith("/elements/:element_id"):
-                partial = json.loads(c["body"]["partial_element"])
-                if "content" in partial:
-                    tools_updates.append(partial["content"])
+                        if str(sub.get("element_id", "")).startswith("tool_"):
+                            live_slots[sub["element_id"]] = sub["text"]["content"]
+            elif uri == "/open-apis/cardkit/v1/cards/:card_id/batch_update":
+                for act in json.loads(c["body"]["actions"]):
+                    kind = act.get("action")
+                    params = act.get("params") or {}
+                    if kind == "add_elements":
+                        for sub in params.get("elements", []):
+                            if str(sub.get("element_id", "")).startswith("tool_"):
+                                live_slots[sub["element_id"]] = sub["text"]["content"]
+                    elif kind == "partial_update_element":
+                        eid = params.get("element_id")
+                        if eid == "thinking_panel" and "header" in params.get("partial_element", {}):
+                            latest_header = params["partial_element"]["header"]["title"]["content"]
+                        elif str(eid).startswith("tool_"):
+                            live_slots[eid] = params["partial_element"]["text"]["content"]
 
-        latest = tools_updates[-1]
-        lines = latest.splitlines()
+        self.assertEqual(sorted(live_slots.keys()), ["tool_0", "tool_1", "tool_2"])
+        self.assertEqual(latest_header, "Tools (5 steps · latest 3)")
+        self.assertIn("cmd_3", live_slots["tool_0"])
+        self.assertIn("cmd_4", live_slots["tool_1"])
+        self.assertIn("cmd_5", live_slots["tool_2"])
+
+        # Finalize replaces live slots with full Markdown panel containing hidden marker + latest 3 commands
+        await session.handle_frame("Done.", finalize=True)
+        final_put = [
+            c for c in tr.calls
+            if c.get("method") == "PUT" and c.get("uri") == "/open-apis/cardkit/v1/cards/:card_id/elements/:element_id"
+        ][-1]
+        final_tools = [
+            sub["content"]
+            for sub in json.loads(final_put["body"]["element"])["elements"]
+            if sub.get("element_id") == "tools_md"
+        ][0]
+        lines = final_tools.splitlines()
         self.assertEqual(len(lines), 4)
         self.assertIn("2 earlier calls hidden", lines[0])
-        self.assertNotIn("cmd_1", latest)
-        self.assertNotIn("cmd_2", latest)
+        self.assertNotIn("cmd_1", final_tools)
+        self.assertNotIn("cmd_2", final_tools)
         self.assertIn("cmd_3", lines[1])
         self.assertIn("cmd_4", lines[2])
         self.assertIn("cmd_5", lines[3])
 
-        # Rolling eviction updates used PATCH .../elements/tools_md rather than streaming PUT
-        tools_patches = [
-            c for c in tr.calls
+    async def test_fixed_window_mode_atomic_batch_updates_and_finalize_full_panel(self) -> None:
+        tr = FakeCardKitTransport()
+        session = CardStreamSession(
+            transport=tr,
+            chat_id="oc_fixed_win",
+            throttle_ms=0,
+            thinking_throttle_ms=0,
+            qps_limit=1000.0,
+            panel_streaming_mode="fixed-window",
+            thinking_preview_lines=2,
+        )
+        await session.handle_frame("", finalize=False)
+        await session.append_thinking_delta("Line one\n```python\nprint('hi')\n```\nLine two checking details.")
+        for i in range(1, 6):
+            await session.record_tool_start("terminal", {"command": f"echo step_{i}"})
+            await session.record_tool_end("terminal")
+
+        # Initial POST inserts collapsible_panel with think_div (plain_text, lines=2)
+        post_calls = [c for c in tr.calls if c.get("uri") == "/open-apis/cardkit/v1/cards/:card_id/elements"]
+        self.assertEqual(len(post_calls), 1)
+        init_panel = json.loads(post_calls[0]["body"]["elements"])[0]
+        think_el = init_panel["elements"][0]
+        self.assertEqual(think_el["tag"], "div")
+        self.assertEqual(think_el["element_id"], "think_div")
+        self.assertEqual(think_el["text"]["tag"], "plain_text")
+        self.assertEqual(think_el["text"]["lines"], 2)
+        self.assertNotIn("\n", think_el["text"]["content"])
+
+        # Subsequent live updates are single atomic batch_update calls with chevron preserved
+        batch_calls = [c for c in tr.calls if c.get("uri") == "/open-apis/cardkit/v1/cards/:card_id/batch_update"]
+        self.assertGreaterEqual(len(batch_calls), 5)
+        for bc in batch_calls:
+            for act in json.loads(bc["body"]["actions"]):
+                if act.get("action") == "partial_update_element" and act["params"].get("element_id") == "thinking_panel":
+                    hdr = act["params"]["partial_element"]["header"]
+                    self.assertEqual(hdr["icon"]["token"], "down-small-ccm_outlined")
+
+        # Body arrives and finalize executes settings -> PUT full markdown panel -> PATCH expanded=false
+        await session.handle_frame("Final answer.", finalize=False)
+        await session.handle_frame("Final answer.", finalize=True)
+        settings_idx = [
+            i for i, c in enumerate(tr.calls)
+            if c.get("uri") == "/open-apis/cardkit/v1/cards/:card_id/settings"
+        ][-1]
+        put_elems = [
+            (i, c) for i, c in enumerate(tr.calls)
+            if c.get("method") == "PUT" and c.get("uri") == "/open-apis/cardkit/v1/cards/:card_id/elements/:element_id"
+        ]
+        self.assertEqual(len(put_elems), 1)
+        put_idx, put_call = put_elems[0]
+        self.assertGreater(put_idx, settings_idx)
+        final_panel = json.loads(put_call["body"]["element"])
+        self.assertFalse(final_panel["expanded"])
+        self.assertIn("print('hi')", final_panel["elements"][0]["content"])
+        tools_final = final_panel["elements"][2]["content"]
+        for i in range(1, 6):
+            self.assertIn(f"echo step_{i}", tools_final)
+
+        collapse_idx = [
+            i for i, c in enumerate(tr.calls)
             if c.get("method") == "PATCH"
             and c.get("uri") == "/open-apis/cardkit/v1/cards/:card_id/elements/:element_id"
-            and c["paths"]["element_id"] == "tools_md"
+            and c["paths"]["element_id"] == "thinking_panel"
+        ][-1]
+        self.assertGreater(collapse_idx, put_idx)
+
+    async def test_compact_mode_single_line_bar_and_post_close_atomic_swap(self) -> None:
+        # 1. Complex turn with thinking, tools, and streaming body
+        tr = FakeCardKitTransport()
+        session = CardStreamSession(
+            transport=tr,
+            chat_id="oc_compact",
+            throttle_ms=0,
+            thinking_throttle_ms=0,
+            qps_limit=1000.0,
+            panel_streaming_mode="compact",
+        )
+        await session.handle_frame("", finalize=False)
+        await session.append_thinking_delta("Analyze cluster metrics cleanly.")
+        await session.record_tool_start("terminal", {"command": "kubectl get pods"})
+        await session.handle_frame("Streaming answer part 1. ", finalize=False)
+        await session.record_tool_end("terminal")
+
+        # Never insert collapsible_panel or delete status_placeholder while streaming
+        self.assertEqual(
+            [c for c in tr.calls if c.get("uri") == "/open-apis/cardkit/v1/cards/:card_id/elements"],
+            [],
+        )
+        self.assertEqual(
+            [
+                c for c in tr.calls
+                if c.get("method") == "DELETE" and (c.get("paths") or {}).get("element_id") == "status_placeholder"
+            ],
+            [],
+        )
+        status_patches = [
+            json.loads(c["body"]["partial_element"])["text"]
+            for c in tr.calls
+            if c.get("method") == "PATCH"
+            and c.get("uri") == "/open-apis/cardkit/v1/cards/:card_id/elements/:element_id"
+            and c["paths"]["element_id"] == "status_placeholder"
         ]
-        self.assertTrue(any("cmd_4" in json.loads(p["body"]["partial_element"]).get("content", "") for p in tools_patches))
+        self.assertGreaterEqual(len(status_patches), 3)
+        self.assertTrue(all(p["lines"] == 1 for p in status_patches))
+        self.assertTrue(any("kubectl get pods" in p["content"] for p in status_patches))
+
+        # Finalize closes streaming_mode first, then performs ONE atomic batch_update swapping bar for panel
+        await session.handle_frame("Streaming answer part 1. Done.", finalize=True)
+        settings_idx = [
+            i for i, c in enumerate(tr.calls)
+            if c.get("uri") == "/open-apis/cardkit/v1/cards/:card_id/settings"
+        ][-1]
+        batch_swaps = [
+            (i, json.loads(c["body"]["actions"]))
+            for i, c in enumerate(tr.calls)
+            if c.get("uri") == "/open-apis/cardkit/v1/cards/:card_id/batch_update"
+        ]
+        self.assertEqual(len(batch_swaps), 1)
+        swap_idx, actions = batch_swaps[0]
+        self.assertGreater(swap_idx, settings_idx)
+        self.assertEqual(actions[0]["action"], "delete_elements")
+        self.assertEqual(actions[0]["params"]["element_ids"], ["status_placeholder"])
+        self.assertEqual(actions[1]["action"], "add_elements")
+        self.assertEqual(actions[1]["params"]["target_element_id"], "md_body")
+        self.assertEqual(actions[1]["params"]["type"], "insert_before")
+        swapped_panel = actions[1]["params"]["elements"][0]
+        self.assertEqual(swapped_panel["element_id"], "thinking_panel")
+        self.assertFalse(swapped_panel["expanded"])
+        self.assertEqual(swapped_panel["elements"][0]["content"], "Analyze cluster metrics cleanly.")
+        self.assertIn("kubectl get pods", swapped_panel["elements"][2]["content"])
+
+        # 2. Simple Q&A in compact mode deletes status_placeholder immediately on first body chunk
+        tr_simple = FakeCardKitTransport()
+        simple = CardStreamSession(
+            transport=tr_simple,
+            chat_id="oc_compact_qa",
+            throttle_ms=0,
+            thinking_throttle_ms=0,
+            qps_limit=1000.0,
+            panel_streaming_mode="compact",
+        )
+        await simple.handle_frame("Direct answer.", finalize=False)
+        await simple.handle_frame("Direct answer.", finalize=True)
+        self.assertEqual(
+            [c for c in tr_simple.calls if c.get("uri") == "/open-apis/cardkit/v1/cards/:card_id/elements"],
+            [],
+        )
+        self.assertEqual(
+            [c for c in tr_simple.calls if c.get("uri") == "/open-apis/cardkit/v1/cards/:card_id/batch_update"],
+            [],
+        )
+        self.assertEqual(
+            [
+                c["paths"]["element_id"]
+                for c in tr_simple.calls
+                if c.get("method") == "DELETE" and c.get("uri") == "/open-apis/cardkit/v1/cards/:card_id/elements/:element_id"
+            ],
+            ["status_placeholder"],
+        )
+
+    async def test_compact_mode_re_inserts_status_bar_if_tool_arrives_after_body_preamble(self) -> None:
+        tr = FakeCardKitTransport()
+        session = CardStreamSession(
+            transport=tr,
+            chat_id="oc_compact_reinsert",
+            throttle_ms=0,
+            thinking_throttle_ms=0,
+            qps_limit=1000.0,
+            panel_streaming_mode="compact",
+        )
+        # Body preamble arrives BEFORE any thinking/tool activity -> status_placeholder deleted
+        await session.handle_frame("Let me check that for you.", finalize=False)
+        deletes_before = [
+            c for c in tr.calls
+            if c.get("method") == "DELETE" and (c.get("paths") or {}).get("element_id") == "status_placeholder"
+        ]
+        self.assertEqual(len(deletes_before), 1)
+        self.assertTrue(session._status_deleted)
+
+        # Tool starts after body deleted placeholder -> must re-insert compact status bar before md_body
+        await session.record_tool_start("read_file", {"path": "README.md"})
+        re_inserts = [
+            c for c in tr.calls
+            if c.get("method") == "POST" and c.get("uri") == "/open-apis/cardkit/v1/cards/:card_id/elements"
+        ]
+        self.assertEqual(len(re_inserts), 1)
+        self.assertEqual(re_inserts[0]["body"]["target_element_id"], "md_body")
+        self.assertEqual(re_inserts[0]["body"]["type"], "insert_before")
+        bar = json.loads(re_inserts[0]["body"]["elements"])[0]
+        self.assertEqual(bar["element_id"], "status_placeholder")
+        self.assertEqual(bar["text"]["lines"], 1)
+        self.assertIn("README.md", bar["text"]["content"])
+        self.assertFalse(session._status_deleted)
+
+        await session.record_tool_end("read_file")
+        await session.handle_frame("Let me check that for you. Checked!", finalize=True)
+        batch_swaps = [
+            json.loads(c["body"]["actions"])
+            for c in tr.calls
+            if c.get("uri") == "/open-apis/cardkit/v1/cards/:card_id/batch_update"
+        ]
+        self.assertEqual(len(batch_swaps), 1)
+        self.assertEqual(batch_swaps[0][0]["action"], "delete_elements")
+        self.assertEqual(batch_swaps[0][1]["action"], "add_elements")
+        self.assertFalse(batch_swaps[0][1]["params"]["elements"][0]["expanded"])
 
 
 if __name__ == "__main__":

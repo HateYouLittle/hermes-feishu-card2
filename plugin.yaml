@@ -90,9 +90,24 @@ config_schema:
     type: int
     default: 0
     label: "Max visible tool calls (0 = all)"
-    description: "Maximum recent tool calls shown in the collapsible panel; older calls fold into a single top summary line (0 = no count limit, bounded by panel byte budget)"
+    description: "Maximum recent tool calls kept in the finalized collapsible panel; older calls fold into a single top summary line (0 = all within panel byte budget; in fixed-window mode live slots default to 3 or min(value, 5))"
   thinking_max_chars:
     type: int
     default: 0
     label: "Max chars of thinking text (0 = no limit)"
-    description: "Maximum characters of reasoning kept in the collapsible panel; set 0 to keep as much as fits within the panel byte budget"
+    description: "Maximum characters of reasoning kept in the finalized collapsible panel (0 = keep all that fits within panel byte budget; also caps live preview when smaller)"
+  panel_streaming_mode:
+    type: str
+    default: "fixed-window"
+    label: "Live panel anti-jitter mode (fixed-window / compact)"
+    description: "How reasoning and tool progress update during streaming: fixed-window shows a height-locked live preview inside the collapsible panel; compact shows a single-line live status bar and expands into the full panel once finished"
+  panel_throttle_ms:
+    type: int
+    default: 500
+    label: "Live panel update throttle (ms)"
+    description: "Minimum interval in milliseconds between live updates to the thinking/tool progress panel or compact status bar during streaming (100-5000)"
+  thinking_preview_lines:
+    type: int
+    default: 2
+    label: "Live thinking preview lines (fixed-window)"
+    description: "Maximum text lines clamped for the live thinking preview inside the fixed-window panel during streaming (1-6)"

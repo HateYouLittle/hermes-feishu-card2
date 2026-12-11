@@ -270,23 +270,48 @@ class TestAdapterE2EMock(unittest.IsolatedAsyncioTestCase):
             # No extra standalone IM_SEND/IM_REPLY beyond the streaming card itself
             im_sends_after = [c for c in tr.calls if c["method"] in {"IM_SEND", "IM_REPLY"}]
             self.assertEqual(len(im_sends_after), len(im_sends_before))
-            def _extract_md_updates(calls: list[dict], element_id: str) -> list[str]:
+            def _extract_panel_updates(calls: list[dict], element_id: str) -> list[str]:
                 out: list[str] = []
                 for c in calls:
                     uri = c.get("uri") or ""
                     paths = c.get("paths") or {}
-                    if paths.get("element_id") != element_id:
-                        continue
-                    if c.get("method") == "PUT" and uri.endswith("/elements/:element_id/content"):
-                        out.append(c["body"]["content"])
-                    elif c.get("method") == "PATCH" and uri.endswith("/elements/:element_id"):
-                        partial = json.loads(c["body"]["partial_element"])
-                        if "content" in partial:
-                            out.append(partial["content"])
+                    if c.get("method") == "POST" and uri == "/open-apis/cardkit/v1/cards/:card_id/elements":
+                        for el in json.loads(c["body"]["elements"]):
+                            for sub in el.get("elements", []):
+                                if sub.get("element_id") == element_id:
+                                    text_obj = sub.get("text")
+                                    out.append(text_obj.get("content", "") if isinstance(text_obj, dict) else sub.get("content", ""))
+                    elif c.get("method") == "POST" and uri == "/open-apis/cardkit/v1/cards/:card_id/batch_update":
+                        for act in json.loads(c["body"]["actions"]):
+                            kind = act.get("action")
+                            params = act.get("params") or {}
+                            if kind == "add_elements":
+                                for sub in params.get("elements", []):
+                                    if sub.get("element_id") == element_id:
+                                        text_obj = sub.get("text")
+                                        out.append(text_obj.get("content", "") if isinstance(text_obj, dict) else sub.get("content", ""))
+                            elif kind == "partial_update_element" and params.get("element_id") == element_id:
+                                partial = params.get("partial_element") or {}
+                                text_obj = partial.get("text")
+                                if isinstance(text_obj, dict) and "content" in text_obj:
+                                    out.append(text_obj["content"])
+                                elif "content" in partial:
+                                    out.append(partial["content"])
+                    elif paths.get("element_id") == "thinking_panel" and c.get("method") == "PUT":
+                        for sub in json.loads(c["body"]["element"]).get("elements", []):
+                            if sub.get("element_id") == element_id:
+                                out.append(sub.get("content", ""))
+                    elif paths.get("element_id") == element_id:
+                        if c.get("method") == "PUT" and uri.endswith("/elements/:element_id/content"):
+                            out.append(c["body"]["content"])
+                        elif c.get("method") == "PATCH" and uri.endswith("/elements/:element_id"):
+                            partial = json.loads(c["body"]["partial_element"])
+                            if "content" in partial:
+                                out.append(partial["content"])
                 return out
 
-            tools_updates = _extract_md_updates(tr.calls, "tools_md")
-            self.assertTrue(any("3 min — iteration 22/500, terminal" in txt for txt in tools_updates))
+            notice_updates = _extract_panel_updates(tr.calls, "panel_notice")
+            self.assertTrue(any("3 min — iteration 22/500, terminal" in txt for txt in notice_updates))
 
             # 2. Subsequent edit_message updates the same card in place
             hb2 = await adapter.edit_message(
@@ -296,13 +321,15 @@ class TestAdapterE2EMock(unittest.IsolatedAsyncioTestCase):
             )
             self.assertTrue(hb2.success)
             self.assertEqual(hb2.message_id, hb1.message_id)
-            tools_updates_2 = _extract_md_updates(tr.calls, "tools_md")
-            self.assertIn("- ⏳ `terminal` — `pytest -q`\n⏳ Working — 6 min — iteration 39/500, terminal", tools_updates_2[-1])
+            notice_updates_2 = _extract_panel_updates(tr.calls, "panel_notice")
+            tool_slot_updates = _extract_panel_updates(tr.calls, "tool_0")
+            self.assertEqual(notice_updates_2[-1], "⏳ Working — 6 min — iteration 39/500, terminal")
+            self.assertTrue(any("`terminal`" in txt and "`pytest -q`" in txt for txt in tool_slot_updates))
 
             # 3. Finalize clears the stale ⏳ Working line while keeping tool entry
             await session.record_tool_end("terminal", result="ok")
             await adapter.send_stream_frame("All checks passed.", finalize=True, chat_id="oc_e2e", reply_to="om_in_hb1")
-            tools_updates_final = _extract_md_updates(tr.calls, "tools_md")
+            tools_updates_final = _extract_panel_updates(tr.calls, "tools_md")
             self.assertEqual(tools_updates_final[-1], "- ✅ `terminal` — `pytest -q`")
 
             # 4. delete_message on virtual id succeeds without IM_DELETE
@@ -486,14 +513,28 @@ class TestAdapterE2EMock(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(ed1.success)
             self.assertEqual(s1._status_notice, "⏳ Working — 6 min — iteration 15/500, terminal")
             self.assertEqual(s2._status_notice, "⏳ Working — 3 min — iteration 22/500, search")
+            def _touched_panel_notice_or_tools(c: dict) -> bool:
+                uri = c.get("uri") or ""
+                if c.get("method") == "POST" and uri == "/open-apis/cardkit/v1/cards/:card_id/batch_update":
+                    for act in json.loads(c["body"]["actions"]):
+                        kind = act.get("action")
+                        params = act.get("params") or {}
+                        if kind == "partial_update_element" and params.get("element_id") == "panel_notice":
+                            return True
+                        if kind == "add_elements" and any(
+                            el.get("element_id") == "panel_notice" for el in params.get("elements", [])
+                        ):
+                            return True
+                    return False
+                return (
+                    (c["method"] == "PUT" and uri.endswith("/elements/:element_id/content"))
+                    or (c["method"] == "PATCH" and uri.endswith("/elements/:element_id"))
+                ) and (c.get("paths") or {}).get("element_id") in {"tools_md", "panel_notice"}
+
             updated_cards = [
                 c["paths"]["card_id"]
                 for c in tr.calls
-                if (
-                    (c["method"] == "PUT" and c["uri"].endswith("/elements/:element_id/content"))
-                    or (c["method"] == "PATCH" and c["uri"].endswith("/elements/:element_id"))
-                )
-                and (c.get("paths") or {}).get("element_id") == "tools_md"
+                if _touched_panel_notice_or_tools(c)
             ]
             self.assertEqual(updated_cards, [s1.card_id])
 

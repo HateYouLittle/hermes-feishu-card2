@@ -18,26 +18,41 @@ from .card_budget import (
 )
 from .card_builder import (
     EL_MD_BODY,
+    EL_PANEL_DIVIDER,
+    EL_PANEL_NOTICE,
     EL_STATUS_PLACEHOLDER,
+    EL_THINKING_DIV,
     EL_THINKING_MD,
     EL_THINKING_PANEL,
     EL_TOOLS_MD,
+    build_compact_status_div,
+    build_fixed_window_panel_element,
+    build_live_notice_div,
+    build_live_thinking_div,
+    build_live_tool_div,
+    build_panel_header,
     build_settings_payload,
     build_static_card,
     build_streaming_card,
     build_thinking_panel_element,
+    tool_slot_id,
 )
 from .config import (
+    DEFAULT_FIXED_WINDOW_TOOL_SLOTS,
     DEFAULT_LANGUAGE,
     DEFAULT_PANEL_MAX_BYTES,
+    DEFAULT_PANEL_STREAMING_MODE,
     DEFAULT_THINKING_MAX_CHARS,
+    DEFAULT_THINKING_PREVIEW_LINES,
     DEFAULT_THINKING_THROTTLE_MS,
     DEFAULT_THROTTLE_MS,
     DEFAULT_TOOL_PREVIEW_CHARS,
     DEFAULT_TOOL_PREVIEW_MAX_PARAMS,
     DEFAULT_TOOL_TIMELINE_MAX_ENTRIES,
     MAX_CARD_BYTES,
+    MAX_FIXED_WINDOW_TOOL_SLOTS,
     normalize_language,
+    normalize_panel_streaming_mode,
 )
 from .i18n import t
 
@@ -202,6 +217,34 @@ def _format_tool_entry_line(entry: dict[str, str], *, preview_override: Optional
     return f"- {icon} `{tool}`"
 
 
+def _flatten_thinking_preview(text: str, *, max_chars: int = 240) -> str:
+    """Flatten reasoning text into a single line tail-capped for ``plain_text`` preview boxes."""
+    flat = " ".join((text or "").split())
+    if not flat or max_chars <= 0:
+        return "" if max_chars <= 0 else flat
+    if len(flat) <= max_chars:
+        return flat
+    if max_chars <= 2:
+        return flat[-max_chars:]
+    avail = max(1, max_chars - 2)
+    tail = flat[-avail:].lstrip()
+    return f"… {tail}" if tail else "…"
+
+
+def _format_tool_slot_line(entry: dict[str, str], *, max_chars: int = 96) -> str:
+    """Format one single-line tool entry for live fixed-window ``div`` slots."""
+    status = entry.get("status", "running")
+    icon = "✅" if status == "done" else ("❌" if status == "error" else "⏳")
+    tool = entry.get("tool", "tool")
+    preview = " ".join((entry.get("preview", "") or "").split())
+    if not preview:
+        return f"{icon} `{tool}`"
+    avail = max(16, max_chars - len(tool) - 8)
+    if len(preview) > avail:
+        preview = preview[: max(4, avail - 3)] + "..."
+    return f"{icon} `{tool}` · `{preview}`"
+
+
 def _clip_tool_entry_line_utf8(entry: dict[str, str], max_bytes: int) -> str:
     full = _format_tool_entry_line(entry)
     if _utf8_bytes(full) <= max_bytes:
@@ -301,6 +344,8 @@ class CardStreamSession:
         tool_timeline_max_entries: int = DEFAULT_TOOL_TIMELINE_MAX_ENTRIES,
         thinking_max_chars: int = DEFAULT_THINKING_MAX_CHARS,
         panel_max_bytes: int = DEFAULT_PANEL_MAX_BYTES,
+        panel_streaming_mode: str = DEFAULT_PANEL_STREAMING_MODE,
+        thinking_preview_lines: int = DEFAULT_THINKING_PREVIEW_LINES,
         fallback_send_fn: Optional[Callable[[str, str, Optional[str], Optional[str]], Awaitable[bool]]] = None,
         loop: Optional[asyncio.AbstractEventLoop] = None,
     ) -> None:
@@ -319,6 +364,8 @@ class CardStreamSession:
         self.tool_timeline_max_entries = max(0, int(tool_timeline_max_entries))
         self.thinking_max_chars = max(0, int(thinking_max_chars))
         self.panel_max_bytes = min(max(512, int(panel_max_bytes)), max(2048, self.max_card_bytes // 2))
+        self.panel_streaming_mode = normalize_panel_streaming_mode(panel_streaming_mode)
+        self.thinking_preview_lines = max(1, min(6, int(thinking_preview_lines)))
         self._fallback_send_fn = fallback_send_fn
         self.loop = loop
 
@@ -345,6 +392,13 @@ class CardStreamSession:
         self._panel_has_tools: bool = False
         self._last_sent_thinking: str = ""
         self._last_sent_tools: str = ""
+        self._live_header_title: str = ""
+        self._live_thinking_preview: str = ""
+        self._live_has_thinking: bool = False
+        self._live_has_divider: bool = False
+        self._live_tool_lines: list[str] = []
+        self._live_notice_text: str = ""
+        self._last_sent_compact_status: str = ""
         self._last_body_flush_at: float = 0.0
         self._last_panel_flush_at: float = 0.0
         self._pending_flush_task: Optional[asyncio.Task[Any]] = None
@@ -368,6 +422,111 @@ class CardStreamSession:
         if count == 1:
             return t("panel_tools_hidden_one", self.language)
         return t("panel_tools_hidden", self.language, count=count)
+
+    def _reset_live_panel_state(self) -> None:
+        self._panel_has_thinking = False
+        self._panel_has_tools = False
+        self._last_sent_thinking = ""
+        self._last_sent_tools = ""
+        self._live_header_title = ""
+        self._live_thinking_preview = ""
+        self._live_has_thinking = False
+        self._live_has_divider = False
+        self._live_tool_lines = []
+        self._live_notice_text = ""
+        self._last_sent_compact_status = ""
+
+    def _effective_live_tool_slots(self) -> int:
+        if self.tool_timeline_max_entries > 0:
+            return min(self.tool_timeline_max_entries, MAX_FIXED_WINDOW_TOOL_SLOTS)
+        return DEFAULT_FIXED_WINDOW_TOOL_SLOTS
+
+    def _live_thinking_char_budget(self) -> int:
+        base = max(120, min(600, self.thinking_preview_lines * 110))
+        if self.thinking_max_chars > 0:
+            return min(base, self.thinking_max_chars)
+        return base
+
+    def _has_live_panel_activity(self) -> bool:
+        has_thinking = bool(self.show_thinking and self.thinking_text.strip())
+        has_tools = bool(self.show_tool_timeline and self._tool_entries)
+        has_notice = bool(self._status_notice.strip())
+        return has_thinking or has_tools or has_notice
+
+    def _format_panel_header_title(
+        self,
+        *,
+        total_tools: int,
+        shown_tools: int,
+        thinking_chars: int,
+        has_thinking: bool,
+        has_tools: bool,
+    ) -> str:
+        if has_thinking and has_tools:
+            if total_tools > shown_tools:
+                return t(
+                    "panel_header_thinking_and_tools_latest",
+                    self.language,
+                    count=total_tools,
+                    shown=shown_tools,
+                )
+            if total_tools == 1:
+                return t("panel_header_thinking_and_tools_one", self.language)
+            return t("panel_header_thinking_and_tools", self.language, count=total_tools)
+        if has_tools:
+            if total_tools > shown_tools:
+                return t("panel_header_tools_latest", self.language, count=total_tools, shown=shown_tools)
+            if total_tools == 1:
+                return t("panel_header_tools_one", self.language)
+            return t("panel_header_tools", self.language, count=total_tools)
+        if has_thinking:
+            return t("panel_header_thinking", self.language, chars=thinking_chars)
+        return t("panel_header_status_only", self.language)
+
+    def _format_compact_status_text(self) -> str:
+        base = ""
+        if self.show_tool_timeline and self._tool_entries:
+            total = len(self._tool_entries)
+            done = sum(1 for e in self._tool_entries if e.get("status") != "running")
+            errors = sum(1 for e in self._tool_entries if e.get("status") == "error")
+            running_indices = [i for i, e in enumerate(self._tool_entries) if e.get("status") == "running"]
+            if running_indices:
+                active_idx = running_indices[-1]
+                entry = self._tool_entries[active_idx]
+                tool = entry.get("tool", "tool")
+                preview = " ".join((entry.get("preview", "") or "").split())
+                if preview:
+                    if len(preview) > 56:
+                        preview = preview[:53] + "..."
+                    target = f"`{tool}` · `{preview}`"
+                else:
+                    target = f"`{tool}`"
+                base = t("compact_bar_tool_running", self.language, step=active_idx + 1, total=total, target=target)
+            elif errors == 1:
+                base = t("compact_bar_tools_error_one", self.language, done=done, total=total)
+            elif errors > 1:
+                base = t("compact_bar_tools_error", self.language, done=done, total=total, errors=errors)
+            elif total == 1:
+                base = t("compact_bar_tools_done_one", self.language)
+            else:
+                base = t("compact_bar_tools_done", self.language, total=total)
+
+            if self.show_thinking and self.thinking_text.strip():
+                base = t(
+                    "compact_bar_with_thinking",
+                    self.language,
+                    base=base,
+                    chars=len(self.thinking_text.strip()),
+                )
+        elif self.show_thinking and self.thinking_text.strip():
+            base = t("compact_bar_thinking", self.language, chars=len(self.thinking_text.strip()))
+
+        notice = " ".join(self._status_notice.split())
+        if notice and base:
+            return f"{notice} · {base}"
+        if notice:
+            return notice
+        return base
 
     def _render_tools_markdown_budgeted(self, byte_budget: Optional[int] = None) -> str:
         notice = self._status_notice.strip()
@@ -639,11 +798,8 @@ class CardStreamSession:
         self._sequence = 0
         self._status_deleted = False
         self._panel_inserted = False
-        self._panel_has_thinking = False
-        self._panel_has_tools = False
         self._last_sent_body = ""
-        self._last_sent_thinking = ""
-        self._last_sent_tools = ""
+        self._reset_live_panel_state()
         card_dict = build_streaming_card(title=title, lang=self.language)
         card_json = json.dumps(card_dict, ensure_ascii=False)
         try:
@@ -713,7 +869,16 @@ class CardStreamSession:
             return True
 
         if not self._status_deleted:
-            await self._delete_element_safe(EL_STATUS_PLACEHOLDER)
+            keep_compact_bar = (
+                self.panel_streaming_mode == "compact"
+                and (
+                    (not is_final and self._has_live_panel_activity())
+                    or bool(self.show_thinking and self.thinking_text.strip())
+                    or bool(self.show_tool_timeline and self._tool_entries)
+                )
+            )
+            if not keep_compact_bar:
+                await self._delete_element_safe(EL_STATUS_PLACEHOLDER)
 
         cut, head_prepared, carry_prefix = find_markdown_split_point(
             raw_seg,
@@ -759,6 +924,8 @@ class CardStreamSession:
             streaming_mode=False,
             summary=head_prepared[:60] if head_prepared else t("stream_part_summary", self.language, part=self._part_index),
         )
+        if self._panel_inserted or self._has_live_panel_activity():
+            await self._finalize_panel_after_close_locked(had_status=bool(self._status_notice))
 
         consumed_from_full = max(1, cut - len(self._carry_prefix))
         self.segment_start_offset = min(len(self.full_text), self.segment_start_offset + consumed_from_full)
@@ -807,23 +974,11 @@ class CardStreamSession:
             had_status = bool(self._status_notice)
             self._status_notice = ""
             self._approval_notice_active = False
-            if self.thinking_text.strip() or self._tool_entries or had_status:
-                await self._flush_panel_locked()
-
-            if not self._status_deleted:
-                await self._delete_element_safe(EL_STATUS_PLACEHOLDER)
 
             seg = self._last_sent_body or prepare_card_markdown(self._current_raw_segment())
             summary = " ".join(seg.split()).strip()[:60] or t("stream_summary_completed", self.language)
             await self._patch_settings_safe(streaming_mode=False, summary=summary)
-            if self._panel_inserted and self.card_id:
-                collapse_res = await self._patch_element_safe(EL_THINKING_PANEL, {"expanded": False})
-                if not getattr(collapse_res, "ok", False):
-                    logger.warning(
-                        "[feishu_card2] CardKit panel collapse failed code=%s msg=%s",
-                        getattr(collapse_res, "code", None),
-                        getattr(collapse_res, "msg", ""),
-                    )
+            await self._finalize_panel_after_close_locked(had_status=had_status)
             self.state = StreamState.CLOSED
             return True
 
@@ -865,7 +1020,12 @@ class CardStreamSession:
             return
         now = time.monotonic()
         elapsed_ms = (now - self._last_panel_flush_at) * 1000.0
-        if not self._panel_inserted or self.thinking_throttle_ms <= 0 or elapsed_ms >= self.thinking_throttle_ms:
+        panel_initialized = (
+            bool(self._last_sent_compact_status)
+            if self.panel_streaming_mode == "compact"
+            else self._panel_inserted
+        )
+        if not panel_initialized or self.thinking_throttle_ms <= 0 or elapsed_ms >= self.thinking_throttle_ms:
             self._cancel_panel_timer()
             async with self._card_lock:
                 await self._flush_panel_locked()
@@ -875,18 +1035,29 @@ class CardStreamSession:
     async def _flush_panel_locked(self) -> None:
         if self.state in {StreamState.CLOSED, StreamState.FALLBACK_STATIC}:
             return
-        thinking_md, tools_md = self._prepare_panel_sections()
-        has_thinking = bool(self.show_thinking and thinking_md)
-        has_tools = bool(tools_md)
-        if not has_thinking and not has_tools:
-            if self._panel_inserted and self.card_id:
-                res = await self._delete_element_safe(EL_THINKING_PANEL)
-                if res:
-                    self._panel_inserted = False
-                    self._panel_has_thinking = False
-                    self._panel_has_tools = False
-                    self._last_sent_thinking = ""
-                    self._last_sent_tools = ""
+        if self.panel_streaming_mode == "compact":
+            await self._flush_compact_panel_locked()
+            return
+        await self._flush_fixed_window_panel_locked()
+
+    async def _flush_compact_panel_locked(self) -> None:
+        if not self._has_live_panel_activity():
+            if self.card_id and not self._status_deleted and self._last_sent_compact_status:
+                idle_text = t("stream_status_thinking", self.language)
+                res = await self._patch_element_safe(
+                    EL_STATUS_PLACEHOLDER,
+                    {
+                        "text": {
+                            "tag": "lark_md",
+                            "content": idle_text,
+                            "text_size": "notation",
+                            "text_color": "grey",
+                            "lines": 1,
+                        }
+                    },
+                )
+                if res.ok:
+                    self._last_sent_compact_status = ""
             return
 
         if self.state == StreamState.IDLE or not self.card_id:
@@ -895,13 +1066,83 @@ class CardStreamSession:
                 self.state = StreamState.FALLBACK_STATIC
                 return
 
+        status_text = self._format_compact_status_text() or " "
+        if self._status_deleted:
+            bar = build_compact_status_div(status_text, element_id=EL_STATUS_PLACEHOLDER)
+            res = await self._post_elements_safe(
+                target_element_id=EL_MD_BODY,
+                elements=[bar],
+                insert_type="insert_before",
+            )
+            if res.ok:
+                self._status_deleted = False
+                self._last_sent_compact_status = status_text
+                self._last_panel_flush_at = time.monotonic()
+            return
+
+        if status_text != self._last_sent_compact_status:
+            res = await self._patch_element_safe(
+                EL_STATUS_PLACEHOLDER,
+                {
+                    "text": {
+                        "tag": "lark_md",
+                        "content": status_text,
+                        "text_size": "notation",
+                        "text_color": "grey",
+                        "lines": 1,
+                    }
+                },
+            )
+            if res.ok:
+                self._last_sent_compact_status = status_text
+                self._last_panel_flush_at = time.monotonic()
+
+    async def _flush_fixed_window_panel_locked(self) -> None:
+        raw_thinking = self.thinking_text.strip() if self.show_thinking else ""
+        has_thinking = bool(raw_thinking)
+        thinking_preview = (
+            _flatten_thinking_preview(raw_thinking, max_chars=self._live_thinking_char_budget())
+            if has_thinking
+            else ""
+        )
+        has_tool_entries = bool(self.show_tool_timeline and self._tool_entries)
+        slots = self._effective_live_tool_slots()
+        total_tools = len(self._tool_entries) if has_tool_entries else 0
+        visible_entries = self._tool_entries[-slots:] if has_tool_entries else []
+        tool_lines = [_format_tool_slot_line(entry) for entry in visible_entries]
+        notice_text = " ".join(self._status_notice.split())
+
+        if not has_thinking and not tool_lines and not notice_text:
+            if self._panel_inserted and self.card_id:
+                res = await self._delete_element_safe(EL_THINKING_PANEL)
+                if res:
+                    self._panel_inserted = False
+                    self._reset_live_panel_state()
+            return
+
+        if self.state == StreamState.IDLE or not self.card_id:
+            created = await self._create_initial_card()
+            if not created or not self.card_id:
+                self.state = StreamState.FALLBACK_STATIC
+                return
+
+        header_title = self._format_panel_header_title(
+            total_tools=total_tools,
+            shown_tools=len(tool_lines),
+            thinking_chars=len(raw_thinking),
+            has_thinking=has_thinking,
+            has_tools=bool(tool_lines),
+        )
+        need_divider = bool(has_thinking and (tool_lines or notice_text))
+
         if not self._panel_inserted:
-            panel = build_thinking_panel_element(
-                thinking_text=thinking_md,
-                tools_text=tools_md,
+            panel = build_fixed_window_panel_element(
+                thinking_preview=thinking_preview,
+                tool_lines=tool_lines,
+                notice_text=notice_text,
+                thinking_lines=self.thinking_preview_lines,
                 expanded=True,
-                include_thinking=has_thinking,
-                include_tools=has_tools,
+                title=header_title,
                 lang=self.language,
             )
             res = await self._post_elements_safe(
@@ -911,40 +1152,341 @@ class CardStreamSession:
             )
             if res.ok:
                 self._panel_inserted = True
-                self._panel_has_thinking = has_thinking
-                self._panel_has_tools = has_tools
-                self._last_sent_thinking = thinking_md if has_thinking else ""
-                self._last_sent_tools = tools_md if has_tools else ""
+                self._live_header_title = header_title
+                self._live_has_thinking = has_thinking
+                self._live_thinking_preview = thinking_preview
+                self._live_has_divider = need_divider
+                self._live_tool_lines = list(tool_lines)
+                self._live_notice_text = notice_text
                 self._last_panel_flush_at = time.monotonic()
             return
 
-        if has_thinking != self._panel_has_thinking or has_tools != self._panel_has_tools:
-            panel = build_thinking_panel_element(
-                thinking_text=thinking_md,
-                tools_text=tools_md,
+        actions = self._build_fixed_window_batch_actions(
+            header_title=header_title,
+            has_thinking=has_thinking,
+            thinking_preview=thinking_preview,
+            need_divider=need_divider,
+            tool_lines=tool_lines,
+            notice_text=notice_text,
+        )
+        if not actions:
+            return
+
+        res = await self._batch_update_safe(actions)
+        if not res.ok:
+            logger.warning(
+                "[feishu_card2] CardKit batch_update failed code=%s msg=%s; falling back to PUT element",
+                getattr(res, "code", None),
+                getattr(res, "msg", ""),
+            )
+            panel = build_fixed_window_panel_element(
+                thinking_preview=thinking_preview,
+                tool_lines=tool_lines,
+                notice_text=notice_text,
+                thinking_lines=self.thinking_preview_lines,
                 expanded=True,
-                include_thinking=has_thinking,
-                include_tools=has_tools,
+                title=header_title,
                 lang=self.language,
             )
             res = await self._put_element_safe(EL_THINKING_PANEL, panel)
+        if res.ok:
+            self._live_header_title = header_title
+            self._live_has_thinking = has_thinking
+            self._live_thinking_preview = thinking_preview
+            self._live_has_divider = need_divider
+            self._live_tool_lines = list(tool_lines)
+            self._live_notice_text = notice_text
+            self._last_panel_flush_at = time.monotonic()
+
+    def _build_fixed_window_batch_actions(
+        self,
+        *,
+        header_title: str,
+        has_thinking: bool,
+        thinking_preview: str,
+        need_divider: bool,
+        tool_lines: list[str],
+        notice_text: str,
+    ) -> list[dict[str, Any]]:
+        """Build atomic ``batch_update`` actions where every ``add_elements`` target already exists."""
+        actions: list[dict[str, Any]] = []
+        delete_ids: list[str] = []
+
+        if header_title != self._live_header_title:
+            actions.append(
+                {
+                    "action": "partial_update_element",
+                    "params": {
+                        "element_id": EL_THINKING_PANEL,
+                        "partial_element": {"header": build_panel_header(header_title)},
+                    },
+                }
+            )
+
+        old_n = len(self._live_tool_lines)
+        new_n = len(tool_lines)
+        old_has_tail = old_n > 0 or bool(self._live_notice_text)
+        handled_tail_addition = False
+
+        # 1. Thinking + divider section
+        if self._live_has_thinking and has_thinking:
+            if thinking_preview != self._live_thinking_preview:
+                actions.append(
+                    {
+                        "action": "partial_update_element",
+                        "params": {
+                            "element_id": EL_THINKING_DIV,
+                            "partial_element": {
+                                "text": {
+                                    "tag": "plain_text",
+                                    "content": thinking_preview or " ",
+                                    "text_size": "notation",
+                                    "text_color": "grey",
+                                    "lines": self.thinking_preview_lines,
+                                }
+                            },
+                        },
+                    }
+                )
+            if need_divider and not self._live_has_divider:
+                added_elements: list[dict[str, Any]] = [{"tag": "hr", "element_id": EL_PANEL_DIVIDER}]
+                if not old_has_tail:
+                    added_elements.extend(build_live_tool_div(i, tool_lines[i]) for i in range(new_n))
+                    if notice_text:
+                        added_elements.append(build_live_notice_div(notice_text))
+                    handled_tail_addition = True
+                actions.append(
+                    {
+                        "action": "add_elements",
+                        "params": {
+                            "type": "insert_after",
+                            "target_element_id": EL_THINKING_DIV,
+                            "elements": added_elements,
+                        },
+                    }
+                )
+            elif not need_divider and self._live_has_divider:
+                delete_ids.append(EL_PANEL_DIVIDER)
+        elif not self._live_has_thinking and has_thinking:
+            head_anchor = tool_slot_id(0) if old_n > 0 else EL_PANEL_NOTICE
+            head_elements: list[dict[str, Any]] = [
+                build_live_thinking_div(thinking_preview, lines=self.thinking_preview_lines)
+            ]
+            if need_divider:
+                head_elements.append({"tag": "hr", "element_id": EL_PANEL_DIVIDER})
+            actions.append(
+                {
+                    "action": "add_elements",
+                    "params": {
+                        "type": "insert_before",
+                        "target_element_id": head_anchor,
+                        "elements": head_elements,
+                    },
+                }
+            )
+        elif self._live_has_thinking and not has_thinking:
+            if not old_has_tail and (new_n > 0 or notice_text):
+                tail_elems = [build_live_tool_div(i, tool_lines[i]) for i in range(new_n)]
+                if notice_text:
+                    tail_elems.append(build_live_notice_div(notice_text))
+                actions.append(
+                    {
+                        "action": "add_elements",
+                        "params": {
+                            "type": "insert_after",
+                            "target_element_id": EL_THINKING_DIV,
+                            "elements": tail_elems,
+                        },
+                    }
+                )
+                handled_tail_addition = True
+            delete_ids.append(EL_THINKING_DIV)
+            if self._live_has_divider:
+                delete_ids.append(EL_PANEL_DIVIDER)
+
+        # 2. Tool slot updates, additions, and deletions
+        for idx in range(min(old_n, new_n)):
+            if tool_lines[idx] != self._live_tool_lines[idx]:
+                actions.append(
+                    {
+                        "action": "partial_update_element",
+                        "params": {
+                            "element_id": tool_slot_id(idx),
+                            "partial_element": {
+                                "text": {
+                                    "tag": "lark_md",
+                                    "content": tool_lines[idx],
+                                    "text_size": "notation",
+                                    "lines": 1,
+                                }
+                            },
+                        },
+                    }
+                )
+
+        if not handled_tail_addition:
+            if new_n > old_n:
+                new_tool_elems = [build_live_tool_div(i, tool_lines[i]) for i in range(old_n, new_n)]
+                add_notice_too = bool(notice_text and not self._live_notice_text)
+                if add_notice_too:
+                    new_tool_elems.append(build_live_notice_div(notice_text))
+                if old_n > 0:
+                    actions.append(
+                        {
+                            "action": "add_elements",
+                            "params": {
+                                "type": "insert_after",
+                                "target_element_id": tool_slot_id(old_n - 1),
+                                "elements": new_tool_elems,
+                            },
+                        }
+                    )
+                else:
+                    # old_has_tail was True when need_divider transition didn't handle it, so EL_PANEL_NOTICE exists.
+                    only_tools = [build_live_tool_div(i, tool_lines[i]) for i in range(new_n)]
+                    actions.append(
+                        {
+                            "action": "add_elements",
+                            "params": {
+                                "type": "insert_before",
+                                "target_element_id": EL_PANEL_NOTICE,
+                                "elements": only_tools,
+                            },
+                        }
+                    )
+            elif new_n < old_n:
+                delete_ids.extend(tool_slot_id(i) for i in range(new_n, old_n))
+
+            # 3. Notice element update / add / remove
+            if self._live_notice_text and notice_text:
+                if notice_text != self._live_notice_text:
+                    actions.append(
+                        {
+                            "action": "partial_update_element",
+                            "params": {
+                                "element_id": EL_PANEL_NOTICE,
+                                "partial_element": {
+                                    "text": {
+                                        "tag": "lark_md",
+                                        "content": notice_text,
+                                        "text_size": "notation",
+                                        "text_color": "grey",
+                                        "lines": 1,
+                                    }
+                                },
+                            },
+                        }
+                    )
+            elif notice_text and not self._live_notice_text and not (new_n > old_n and old_n > 0):
+                # old_n > 0 is guaranteed here (otherwise handled_tail_addition or EL_THINKING_DIV was removed)
+                if old_n > 0:
+                    anchor_idx = min(old_n - 1, new_n - 1) if new_n > 0 else old_n - 1
+                    actions.append(
+                        {
+                            "action": "add_elements",
+                            "params": {
+                                "type": "insert_after",
+                                "target_element_id": tool_slot_id(anchor_idx),
+                                "elements": [build_live_notice_div(notice_text)],
+                            },
+                        }
+                    )
+            elif self._live_notice_text and not notice_text:
+                delete_ids.append(EL_PANEL_NOTICE)
+
+        if delete_ids:
+            actions.append(
+                {
+                    "action": "delete_elements",
+                    "params": {"element_ids": delete_ids},
+                }
+            )
+        return actions
+
+    async def _finalize_panel_after_close_locked(self, *, had_status: bool = False) -> None:
+        """Replace live preview/status bar with the complete collapsed panel AFTER ``streaming_mode=False``."""
+        if not self.card_id:
+            return
+        thinking_md, tools_md = self._prepare_panel_sections()
+        has_thinking = bool(self.show_thinking and thinking_md)
+        has_tools = bool(tools_md)
+
+        if not has_thinking and not has_tools:
+            if self._panel_inserted:
+                res = await self._delete_element_safe(EL_THINKING_PANEL)
+                if res:
+                    self._panel_inserted = False
+                    self._reset_live_panel_state()
+            if not self._status_deleted:
+                await self._delete_element_safe(EL_STATUS_PLACEHOLDER)
+            return
+
+        final_panel = build_thinking_panel_element(
+            thinking_text=thinking_md,
+            tools_text=tools_md,
+            expanded=False,
+            include_thinking=has_thinking,
+            include_tools=has_tools,
+            lang=self.language,
+        )
+
+        if self.panel_streaming_mode == "compact" and not self._panel_inserted:
+            actions: list[dict[str, Any]] = []
+            if not self._status_deleted:
+                actions.append({"action": "delete_elements", "params": {"element_ids": [EL_STATUS_PLACEHOLDER]}})
+            actions.append(
+                {
+                    "action": "add_elements",
+                    "params": {
+                        "type": "insert_before",
+                        "target_element_id": EL_MD_BODY,
+                        "elements": [final_panel],
+                    },
+                }
+            )
+            res = await self._batch_update_safe(actions)
             if res.ok:
+                self._status_deleted = True
+                self._panel_inserted = True
                 self._panel_has_thinking = has_thinking
                 self._panel_has_tools = has_tools
                 self._last_sent_thinking = thinking_md if has_thinking else ""
                 self._last_sent_tools = tools_md if has_tools else ""
-                self._last_panel_flush_at = time.monotonic()
-            return
+                return
+            logger.warning(
+                "[feishu_card2] CardKit compact finalize swap failed code=%s msg=%s; falling back to POST",
+                getattr(res, "code", None),
+                getattr(res, "msg", ""),
+            )
 
-        if has_thinking and self._panel_has_thinking and thinking_md != self._last_sent_thinking:
-            r1 = await self._update_panel_markdown_element(EL_THINKING_MD, self._last_sent_thinking, thinking_md)
-            if r1.ok:
-                self._last_sent_thinking = thinking_md
-        if has_tools and self._panel_has_tools and tools_md != self._last_sent_tools:
-            r2 = await self._update_panel_markdown_element(EL_TOOLS_MD, self._last_sent_tools, tools_md)
-            if r2.ok:
-                self._last_sent_tools = tools_md
-        self._last_panel_flush_at = time.monotonic()
+        if not self._status_deleted:
+            await self._delete_element_safe(EL_STATUS_PLACEHOLDER)
+
+        if not self._panel_inserted:
+            res = await self._post_elements_safe(
+                target_element_id=EL_MD_BODY,
+                elements=[final_panel],
+                insert_type="insert_before",
+            )
+            if res.ok:
+                self._panel_inserted = True
+        else:
+            res = await self._put_element_safe(EL_THINKING_PANEL, final_panel)
+
+        if res.ok:
+            self._panel_has_thinking = has_thinking
+            self._panel_has_tools = has_tools
+            self._last_sent_thinking = thinking_md if has_thinking else ""
+            self._last_sent_tools = tools_md if has_tools else ""
+
+        if self._panel_inserted and self.card_id:
+            collapse_res = await self._patch_element_safe(EL_THINKING_PANEL, {"expanded": False})
+            if not getattr(collapse_res, "ok", False):
+                logger.warning(
+                    "[feishu_card2] CardKit panel collapse failed code=%s msg=%s",
+                    getattr(collapse_res, "code", None),
+                    getattr(collapse_res, "msg", ""),
+                )
 
     async def _update_panel_markdown_element(self, element_id: str, prev_content: str, new_content: str) -> Any:
         """Use streaming PUT only for pure prefix appends; PATCH silently on rewrites to prevent typewriter replay jitter."""
@@ -953,6 +1495,12 @@ class CardStreamSession:
         res = await self._patch_element_safe(element_id, {"content": new_content})
         if res.ok:
             return res
+        logger.warning(
+            "[feishu_card2] CardKit panel PATCH failed element=%s code=%s msg=%s; falling back to PUT",
+            element_id,
+            getattr(res, "code", None),
+            getattr(res, "msg", ""),
+        )
         return await self._put_content_simple(element_id, new_content)
 
     async def _put_content_with_recovery(self, element_id: str, content: str) -> str:
@@ -1027,6 +1575,21 @@ class CardStreamSession:
             paths={"card_id": self.card_id, "element_id": element_id},
             body={
                 "partial_element": json.dumps(partial_element, ensure_ascii=False),
+                "sequence": seq,
+                "uuid": str(uuid.uuid4()),
+            },
+        )
+
+    async def _batch_update_safe(self, actions: list[dict[str, Any]]) -> Any:
+        assert self.card_id is not None
+        await self._bucket.acquire()
+        seq = self._next_sequence()
+        return await self.transport.request_json(
+            "POST",
+            "/open-apis/cardkit/v1/cards/:card_id/batch_update",
+            paths={"card_id": self.card_id},
+            body={
+                "actions": json.dumps(actions, ensure_ascii=False),
                 "sequence": seq,
                 "uuid": str(uuid.uuid4()),
             },
@@ -1228,11 +1791,14 @@ class CardStreamManager:
                 show_thinking=settings.show_thinking,
                 show_tool_timeline=settings.show_tool_timeline,
                 throttle_ms=settings.throttle_ms,
+                thinking_throttle_ms=settings.panel_throttle_ms,
                 language=settings.language,
                 tool_preview_chars=settings.tool_preview_chars,
                 tool_preview_max_params=settings.tool_preview_max_params,
                 tool_timeline_max_entries=settings.tool_timeline_max_entries,
                 thinking_max_chars=settings.thinking_max_chars,
+                panel_streaming_mode=settings.panel_streaming_mode,
+                thinking_preview_lines=settings.thinking_preview_lines,
                 fallback_send_fn=_fallback_send,
                 loop=loop,
             )
