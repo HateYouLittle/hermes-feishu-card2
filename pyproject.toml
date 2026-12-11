@@ -1,6 +1,6 @@
 [project]
 name = "hermes-feishu-card2"
-version = "0.1.4"
+version = "0.1.5"
 description = "Feishu/Lark Card JSON 2.0 and CardKit v1 streaming platform plugin for Hermes Agent"
 readme = "README.md"
 license = { text = "MIT" }
