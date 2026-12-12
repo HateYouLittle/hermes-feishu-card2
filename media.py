@@ -17,6 +17,11 @@ from gateway.platforms.base import (
 )
 from gateway.platforms.helpers import platform_http_client
 
+try:
+    from gateway.platforms.base import cache_video_from_bytes_async
+except ImportError:  # pragma: no cover - older Hermes builds
+    cache_video_from_bytes_async = None
+
 logger = logging.getLogger(__name__)
 
 _FEISHU_FILE_TYPE_MAP = {
@@ -33,6 +38,32 @@ _FEISHU_FILE_TYPE_MAP = {
     ".ppt": "ppt",
     ".pptx": "ppt",
 }
+
+
+_AUDIO_EXT_MIME_MAP = {
+    ".ogg": "audio/ogg", ".opus": "audio/ogg", ".oga": "audio/ogg", ".mp3": "audio/mpeg",
+    ".wav": "audio/wav", ".m4a": "audio/mp4", ".aac": "audio/aac", ".amr": "audio/amr",
+    ".webm": "audio/webm", ".flac": "audio/flac",
+}
+_VIDEO_EXT_MIME_MAP = {
+    ".mp4": "video/mp4", ".mov": "video/quicktime", ".webm": "video/webm",
+    ".mkv": "video/x-matroska", ".avi": "video/x-msvideo", ".m4v": "video/x-m4v",
+}
+
+
+def _sniff_image_ext_and_mime(data: bytes) -> tuple[str, str]:
+    """Detect image ext/MIME from magic bytes (fallback PNG)."""
+    if data[:8] == b"\x89PNG\r\n\x1a\n":
+        return ".png", "image/png"
+    if data[:3] == b"\xff\xd8\xff":
+        return ".jpg", "image/jpeg"
+    if data[:6] in {b"GIF87a", b"GIF89a"}:
+        return ".gif", "image/gif"
+    if len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return ".webp", "image/webp"
+    if data[:2] == b"BM":
+        return ".bmp", "image/bmp"
+    return ".png", "image/png"
 
 
 def map_feishu_file_type(file_path: Path, explicit: Optional[str] = None) -> str:
@@ -117,12 +148,26 @@ async def cache_inbound_resource(
         return None
 
     if msg_type == "image":
-        path = await cache_image_from_bytes_async(data, ext=".png")
-        return path, "image/png"
-    if msg_type in {"audio", "media"}:
-        ext = Path(file_name).suffix if file_name else ".ogg"
-        path = await cache_audio_from_bytes_async(data, ext=ext or ".ogg")
-        return path, "audio/ogg"
+        ext, mime = _sniff_image_ext_and_mime(data)
+        path = await cache_image_from_bytes_async(data, ext=ext)
+        return path, mime
+    if msg_type == "audio":
+        ext = (Path(file_name).suffix.lower() if file_name else "") or ".ogg"
+        path = await cache_audio_from_bytes_async(data, ext=ext)
+        mime = _AUDIO_EXT_MIME_MAP.get(Path(path).suffix.lower()) or mimetypes.guess_type(path)[0] or "audio/ogg"
+        if not mime.startswith("audio/"):
+            mime = "audio/ogg"
+        return path, mime
+    if msg_type == "media":
+        ext = (Path(file_name).suffix.lower() if file_name else "") or ".mp4"
+        if cache_video_from_bytes_async is not None:
+            path = await cache_video_from_bytes_async(data, ext=ext)
+        else:
+            path = await cache_document_from_bytes_async(data, Path(file_name or f"{file_key}{ext}").name)
+        mime = _VIDEO_EXT_MIME_MAP.get(ext) or mimetypes.guess_type(f"video{ext}")[0] or "video/mp4"
+        if not mime.startswith("video/"):
+            mime = "video/mp4"
+        return path, mime
     safe_name = Path(file_name or f"{file_key}.bin").name
     path = await cache_document_from_bytes_async(data, safe_name)
     guessed, _ = mimetypes.guess_type(safe_name)

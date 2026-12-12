@@ -47,6 +47,13 @@ from .media import (
     upload_file_bytes,
     upload_image_bytes,
 )
+from .merge_forward import (
+    MERGE_FORWARD_FALLBACK_TEXT,
+    MergeForwardMediaItem,
+    _walk_post_resources,
+    describe_other_message,
+    fetch_merge_forward_expansion,
+)
 from .transport import FeishuApiResult, FeishuTransport
 from .turn_registry import get_turn_registry
 
@@ -179,6 +186,10 @@ def parse_inbound_post_content(raw_content: str, mention_keys: Optional[dict[str
                     lang = str(elem.get("language") or "").strip()
                     code = str(elem.get("text") or elem.get("content") or "")
                     row_parts.append(f"\n```{lang}\n{code}\n```\n")
+                elif tag == "emotion":
+                    emoji = str(elem.get("emoji_type") or "").strip()
+                    if emoji:
+                        row_parts.append(f":{emoji}:")
                 elif tag == "img":
                     img_key = str(elem.get("image_key") or "").strip()
                     if img_key:
@@ -621,7 +632,13 @@ class FeishuCard2Adapter(BasePlatformAdapter):
 
         msg_type = str(getattr(message, "message_type", "") or "text").lower()
         raw_content = str(getattr(message, "content", "") or "")
-        text, msg_kind, post_img_keys = self._extract_inbound_text(msg_type, raw_content, mentions)
+        merge_forward_media: list[MergeForwardMediaItem] = []
+        if msg_type == "merge_forward":
+            text, merge_forward_media = await self._expand_merge_forward(message_id)
+            msg_kind = MessageType.TEXT
+            post_img_keys: list[str] = []
+        else:
+            text, msg_kind, post_img_keys = self._extract_inbound_text(msg_type, raw_content, mentions)
         if not text and msg_kind == MessageType.TEXT and not post_img_keys:
             return
 
@@ -630,6 +647,7 @@ class FeishuCard2Adapter(BasePlatformAdapter):
             msg_type=msg_type,
             raw_content=raw_content,
             post_image_keys=post_img_keys,
+            merge_forward_media=merge_forward_media,
         )
 
         root_id = str(getattr(message, "root_id", "") or "").strip() or None
@@ -663,6 +681,7 @@ class FeishuCard2Adapter(BasePlatformAdapter):
         msg_type: str,
         raw_content: str,
         post_image_keys: list[str],
+        merge_forward_media: Optional[list[MergeForwardMediaItem]] = None,
     ) -> tuple[list[str], list[str], list[str]]:
         if not message_id or self.transport is None:
             return [], [], []
@@ -683,9 +702,17 @@ class FeishuCard2Adapter(BasePlatformAdapter):
             file_name = str(parsed.get("file_name") or "").strip() or None
             if file_key:
                 targets.append((file_key, msg_type, file_name))
-        elif msg_type == "post" and post_image_keys:
-            for img_key in post_image_keys:
-                targets.append((img_key, "image", None))
+        elif msg_type == "post":
+            seen_post: set[tuple[str, str]] = set()
+            for kind, key, name in [("image", k, None) for k in post_image_keys] + _walk_post_resources(raw_content):
+                if key and (kind, key) not in seen_post:
+                    seen_post.add((kind, key))
+                    targets.append((key, kind, name))
+        elif msg_type == "merge_forward" and merge_forward_media:
+            # Feishu only serves child resources via the TOP-LEVEL merge_forward message_id.
+            for m in merge_forward_media:
+                if m.file_key:
+                    targets.append((m.file_key, m.msg_type, m.file_name))
 
         media_urls: list[str] = []
         media_types: list[str] = []
@@ -725,6 +752,17 @@ class FeishuCard2Adapter(BasePlatformAdapter):
                 return True
         return False
 
+    async def _expand_merge_forward(self, message_id: str) -> tuple[str, list[MergeForwardMediaItem]]:
+        """Expand a ``merge_forward`` message via REST, falling back explicitly on failure."""
+        expansion = await fetch_merge_forward_expansion(
+            self.transport,
+            message_id,
+            post_parser=parse_inbound_post_content,
+        )
+        if expansion.transcript:
+            return expansion.transcript, list(expansion.media)
+        return MERGE_FORWARD_FALLBACK_TEXT, []
+
     def _extract_inbound_text(
         self, msg_type: str, raw_content: str, mentions: list[Any]
     ) -> tuple[str, MessageType, list[str]]:
@@ -742,7 +780,7 @@ class FeishuCard2Adapter(BasePlatformAdapter):
             except (TypeError, ValueError):
                 parsed = {"text": raw_content}
             text = str(parsed.get("text") or "") if isinstance(parsed, dict) else str(raw_content)
-            for key in mention_keys:
+            for key in sorted(mention_keys, key=len, reverse=True):
                 text = text.replace(key, "")
             text = _MENTION_PLACEHOLDER_RE.sub("", text).strip()
             return text, MessageType.TEXT, []
@@ -750,15 +788,30 @@ class FeishuCard2Adapter(BasePlatformAdapter):
         if msg_type == "post":
             text, img_keys = parse_inbound_post_content(raw_content, mention_keys)
             text = _MENTION_PLACEHOLDER_RE.sub("", text).strip()
+            extra = [
+                f"[file: {n}]" if n else "[file]"
+                for t, _k, n in _walk_post_resources(raw_content)
+                if t == "file"
+            ]
+            if extra:
+                text = f"{text} {' '.join(extra)}".strip()
             return text, MessageType.TEXT, img_keys
 
         if msg_type == "image":
             return "[User sent an image]", MessageType.PHOTO, []
-        if msg_type in {"audio", "media"}:
-            return "[User sent audio/media]", MessageType.VOICE, []
+        if msg_type == "audio":
+            return "[User sent audio]", MessageType.VOICE, []
+        if msg_type == "media":
+            return "[User sent a video]", MessageType.VIDEO, []
         if msg_type == "file":
             return "[User sent a file]", MessageType.DOCUMENT, []
+        if msg_type == "merge_forward":
+            return MERGE_FORWARD_FALLBACK_TEXT, MessageType.TEXT, []
 
+        if msg_type == "interactive":
+            return raw_content.strip(), MessageType.TEXT, []
+        if msg_type:
+            return describe_other_message(msg_type, raw_content), MessageType.TEXT, []
         return raw_content.strip(), MessageType.TEXT, []
 
     async def _send_exec_approval_prompt(self, prompt: ExecApprovalPrompt) -> SendResult:

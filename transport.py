@@ -82,7 +82,7 @@ def normalize_base_response(resp: Any) -> FeishuApiResult:
         data = {}
         inner = getattr(resp, "data", None)
         if inner is not None:
-            for key in ("message_id", "card_id", "chat_id", "name", "chat_type", "image_key", "file_key"):
+            for key in ("message_id", "card_id", "chat_id", "name", "chat_type", "image_key", "file_key", "items"):
                 val = getattr(inner, key, None)
                 if val is not None:
                     data[key] = val
@@ -413,6 +413,21 @@ class FeishuTransport:
             "GET",
             "/open-apis/im/v1/chats/:chat_id",
             paths={"chat_id": chat_id},
+        )
+
+    async def get_message(
+        self,
+        message_id: str,
+        *,
+        card_msg_content_type: Optional[str] = "user_card_content",
+    ) -> FeishuApiResult:
+        """Fetch a message (including merge_forward children) via GET /open-apis/im/v1/messages/:message_id."""
+        queries = [("card_msg_content_type", card_msg_content_type)] if card_msg_content_type else None
+        return await self.request_json(
+            "GET",
+            "/open-apis/im/v1/messages/:message_id",
+            paths={"message_id": message_id},
+            queries=queries,
         )
 
     def start_ws(
