@@ -98,7 +98,13 @@ _PRIMARY_ARG_KEYS = (
 )
 
 _TRAILING_CURSORS = (" ▉", "▉", " ▍", "▍", " ▌", "▌", " ■", "■", " █", "█")
-_TRANSIENT_GATEWAY_CODES = frozenset({429, 502, 503, 504})
+_TRANSIENT_GATEWAY_CODES = frozenset({429, 502, 503, 504, 99991400})
+# Explicit rate-limit rejections (request not executed): safe to retry for every method, POST included.
+_RATE_LIMIT_CODES = frozenset({429, 99991400})
+# Gateway 5xx may have applied the write: only idempotent methods are retried blindly.
+_IDEMPOTENT_RETRY_METHODS = frozenset({"PUT", "PATCH", "DELETE"})
+# Exact Hermes core approval-boundary placeholder (gateway/stream_consumer.py _DEFAULT_BOUNDARY_PLACEHOLDER).
+_APPROVAL_BOUNDARY_PLACEHOLDERS = frozenset({"⏸ 等待审批中..."})
 _MAX_TRANSIENT_RETRIES = 2
 _MAX_TRANSPORT_EXCEPTION_RETRIES = 2
 _TRANSPORT_EXCEPTION_RETRY_BASE_S = 0.4
@@ -430,11 +436,12 @@ def _is_progress_overlay_block(
 
 
 def _is_approval_boundary_text(text: str) -> bool:
-    """Detect Hermes Gateway approval-boundary placeholders so Card 1 stays open."""
-    s = (text or "").strip().lower()
-    if not s:
-        return False
-    return ("等待审批" in s) or ("awaiting approval" in s) or ("waiting for approval" in s)
+    """Detect the exact legacy Hermes core approval-boundary placeholder so Card 1 stays open.
+
+    Current core skips the boundary frame (``NATIVE_STREAM_KEEP_OPEN_ON_APPROVAL``); only an exact
+    placeholder match is honoured so real answers that merely mention approvals are never swallowed.
+    """
+    return (text or "").strip() in _APPROVAL_BOUNDARY_PLACEHOLDERS
 
 
 def _is_streaming_mode_closed_error(res: Any) -> bool:
@@ -576,6 +583,7 @@ class CardStreamSession:
         self._live_notice_text: str = ""
         self._last_sent_compact_status: str = ""
         self._last_body_flush_at: float = 0.0
+        self._rate_limit_until: float = 0.0
         self._last_panel_flush_at: float = 0.0
         self._pending_flush_task: Optional[asyncio.Task[Any]] = None
         self._pending_panel_task: Optional[asyncio.Task[Any]] = None
@@ -814,6 +822,8 @@ class CardStreamSession:
     async def set_status_notice(self, text: str) -> bool:
         if not self.can_accept_status_notice():
             return False
+        # Gateway heartbeats arrive here during long tools: they prove the turn is alive.
+        self._touch_activity()
         self._status_notice = (text or "").strip()
         self._cancel_panel_timer()
         async with self._card_lock:
@@ -1180,10 +1190,17 @@ class CardStreamSession:
             return True
 
         now = time.monotonic()
+        cooldown_remaining_s = self._rate_limit_until - now
+        if cooldown_remaining_s > 0:
+            # Rate-limit cooldown: never cancel an already scheduled retry or issue PUTs early.
+            self._schedule_body_flush(max(0.05, cooldown_remaining_s))
+            return True
         elapsed_ms = (now - self._last_body_flush_at) * 1000.0
         if self.throttle_ms <= 0 or elapsed_ms >= self.throttle_ms:
             self._cancel_body_timer()
-            return await self._flush_body_once()
+            ok = await self._flush_body_once()
+            # Mid-stream degrade keeps the text for finalize; False would make core re-send the answer.
+            return ok or self.state == StreamState.FALLBACK_STATIC
 
         self._schedule_body_flush((self.throttle_ms - elapsed_ms) / 1000.0)
         return True
@@ -1569,6 +1586,12 @@ class CardStreamSession:
             return await self._flush_body_locked(is_final=False)
 
     async def _flush_body_locked(self, *, is_final: bool, _depth: int = 0) -> bool:
+        if not is_final:
+            cooldown_remaining_s = self._rate_limit_until - time.monotonic()
+            if cooldown_remaining_s > 0:
+                # Guard delayed/direct non-final flushes too so no PUT fires during cooldown.
+                self._schedule_body_flush(max(0.05, cooldown_remaining_s))
+                return True
         raw_seg = self._current_raw_segment()
         if not raw_seg.strip():
             return True
@@ -1663,6 +1686,13 @@ class CardStreamSession:
                 _depth=_depth,
             )
         if res == "fallback":
+            if not is_final and self._last_put_failed_code in _RATE_LIMIT_CODES:
+                # Rate limited after retries: back off via monotonic cooldown and retry on a timer
+                # instead of degrading. Works both from handle_frame and from _delayed() itself.
+                cooldown_s = max(1.0, self.throttle_ms / 1000.0)
+                self._rate_limit_until = max(self._rate_limit_until, time.monotonic() + cooldown_s)
+                self._schedule_body_flush(max(0.05, self._rate_limit_until - time.monotonic()))
+                return True
             self.state = StreamState.FALLBACK_STATIC
             return False
 
@@ -1984,7 +2014,36 @@ class CardStreamSession:
 
     async def _flush_fallback_static(self) -> bool:
         """Level 2 & 3 fallback: send remaining text as static Card 2.0 chunks or plain text."""
-        remaining_raw = self._current_raw_segment() or " "
+        remaining_raw = self._current_raw_segment()
+        committed = min(self._last_committed_raw_len, len(remaining_raw))
+        if (
+            self.card_id
+            and committed > 0
+            and self._last_sent_body
+            and prepare_card_markdown(remaining_raw[:committed]) == self._last_sent_body
+        ):
+            # The streaming card already shows this prefix: only send the uncommitted tail.
+            head_raw = remaining_raw[:committed]
+            tail_raw = remaining_raw[committed:]
+            if not tail_raw.strip():
+                remaining_raw = ""
+            else:
+                reopen = ""
+                fence_state = _open_fence_state_at(head_raw)
+                if fence_state is not None:
+                    reopen = f"{fence_state[0]}{fence_state[1]}\n"
+                else:
+                    table_hdr = _active_table_header_at(head_raw, tail_raw)
+                    if table_hdr is not None:
+                        reopen = f"{table_hdr}\n"
+                remaining_raw = f"{reopen}{tail_raw}"
+            if not remaining_raw:
+                self._used_fallback_static = True
+                self.card_id = None
+                self.card_message_id = None
+                self.state = StreamState.CLOSED
+                return True
+        remaining_raw = remaining_raw or " "
         worst_title = t("stream_cont_title", self.language, part=self._part_index + 99)
 
         def _static_probe(md_chunk: str) -> dict[str, Any]:
@@ -2562,13 +2621,16 @@ class CardStreamSession:
         transient_retries = 0
         transport_exc_retries = 0
         idempotent_method = method.upper() in ("PUT", "PATCH")
+        retry_5xx = method.upper() in _IDEMPOTENT_RETRY_METHODS
+        # One logical write = one uuid: CardKit dedupes replays (5xx/429/300317) by uuid.
+        req_uuid = str(uuid.uuid4()) if include_uuid else None
         while True:
             await self._bucket.acquire()
             req_body = dict(body) if body is not None else {}
             if with_sequence:
                 req_body["sequence"] = self._next_sequence()
-            if include_uuid:
-                req_body["uuid"] = str(uuid.uuid4())
+            if req_uuid is not None:
+                req_body["uuid"] = req_uuid
             try:
                 res = await self.transport.request_json(
                     method,
@@ -2608,7 +2670,11 @@ class CardStreamSession:
                     retried_interacting = True
                     await asyncio.sleep(0.3)
                     continue
-                if code in _TRANSIENT_GATEWAY_CODES and transient_retries < _MAX_TRANSIENT_RETRIES:
+                if (
+                    code in _TRANSIENT_GATEWAY_CODES
+                    and (retry_5xx or code in _RATE_LIMIT_CODES)
+                    and transient_retries < _MAX_TRANSIENT_RETRIES
+                ):
                     delay_s = _TRANSIENT_RETRY_BASE_DELAY_S * (2**transient_retries)
                     transient_retries += 1
                     logger.warning(
@@ -2809,6 +2875,9 @@ class CardStreamSession:
         async def _delayed() -> None:
             try:
                 await asyncio.sleep(max(0.01, delay_s))
+                # Release our own slot so a rate-limited flush inside _flush_body_once() can reschedule.
+                if self._pending_flush_task is asyncio.current_task():
+                    self._pending_flush_task = None
                 await self._flush_body_once()
             except asyncio.CancelledError:
                 raise
@@ -2877,31 +2946,84 @@ class CardStreamManager:
             touch(session)
 
     def _prune_stale_sessions(self, *, ttl_s: float = _SESSION_IDLE_TTL_S) -> None:
-        """Evict idle/abandoned stream sessions that never received ``finalize=True``."""
+        """Evict idle/abandoned stream sessions that never received ``finalize=True``.
+
+        Both ``ttl_s`` and ``hard_ttl_s = max(ttl_s * 4, 2 * 3600)`` are measured from last
+        activity (``_last_activity_at``, falling back to ``_created_at``), so heartbeats keep
+        genuinely active long tasks alive. ``hard_ttl_s`` is a ceiling on inactivity for
+        busy/approval-parked sessions: once exceeded, stuck running-tool or approval flags
+        (e.g. after TurnContextRegistry evicts the turn) can no longer exempt the session.
+        """
         now = time.monotonic()
-        for key, sess in list(self._sessions.items()):
+        hard_ttl_s = max(ttl_s * 4, 2 * 3600.0)
+
+        def _expired(sess: Any) -> bool:
+            if sess.state == StreamState.CLOSED:
+                return True
             last_act = getattr(sess, "_last_activity_at", getattr(sess, "_created_at", now))
-            if sess.state == StreamState.CLOSED or (now - last_act > ttl_s):
+            age_s = now - last_act
+            if age_s > hard_ttl_s:
+                return True
+            if age_s <= ttl_s:
+                return False
+            # A long tool run or a pending approval is a paused turn, not an abandoned one.
+            running_tools = any(bool(q) for q in (getattr(sess, "_active_tools", None) or {}).values())
+            return not (running_tools or getattr(sess, "awaiting_approval_resume", False))
+
+        # A main session can appear in both _sessions and _turn_sessions: close it only once.
+        seen_ids: set[int] = set()
+        to_close: list[Any] = []
+        for key, sess in list(self._sessions.items()):
+            if _expired(sess):
                 if self._sessions.get(key) is sess:
                     self._sessions.pop(key, None)
-                sess._cancel_timers()
-                if sess.state != StreamState.CLOSED:
-                    sess.state = StreamState.CLOSED
-                self._registry.unregister_stream(sess)
+                if id(sess) not in seen_ids:
+                    seen_ids.add(id(sess))
+                    to_close.append(sess)
 
         # Turn-only concurrent sessions intentionally do not occupy a slot in self._sessions;
-        # prune them by CLOSED state or idle TTL only (never by absence from _sessions).
+        # prune them by CLOSED state or TTL only (never by absence from _sessions).
         turn_map = self.__dict__.get("_turn_sessions")
         if turn_map:
             for tid, tsess in list(turn_map.items()):
-                last_act = getattr(tsess, "_last_activity_at", getattr(tsess, "_created_at", now))
-                if tsess.state == StreamState.CLOSED or (now - last_act > ttl_s):
+                if _expired(tsess):
                     if turn_map.get(tid) is tsess:
                         turn_map.pop(tid, None)
-                    tsess._cancel_timers()
-                    if tsess.state != StreamState.CLOSED:
-                        tsess.state = StreamState.CLOSED
-                    self._registry.unregister_stream(tsess)
+                    if id(tsess) not in seen_ids:
+                        seen_ids.add(id(tsess))
+                        to_close.append(tsess)
+
+        for sess in to_close:
+            self._close_pruned_session(sess)
+            self._registry.unregister_stream(sess)
+
+    def _close_pruned_session(self, sess: Any) -> None:
+        """Really close an evicted card (streaming_mode, stop bar, panel) under its lock in the background."""
+        sess._cancel_timers()
+        # Mark interrupted synchronously so an in-flight _create_initial_card() cannot revive
+        # the session to STREAMING after this prune, even when card_id is still None.
+        sess._interrupted = True
+        if sess.state == StreamState.CLOSED:
+            return
+        bg_tasks = getattr(sess, "_bg_tasks", None)
+        if getattr(sess, "card_id", None) and bg_tasks is not None:
+            try:
+                task = asyncio.get_running_loop().create_task(sess.interrupt())
+            except RuntimeError:
+                task = None
+            if task is not None:
+                bg_tasks.add(task)
+
+                def _on_done(done_task: asyncio.Task[Any]) -> None:
+                    bg_tasks.discard(done_task)
+                    if not done_task.cancelled():
+                        exc = done_task.exception()
+                        if exc is not None:
+                            logger.warning("[feishu_card2] Pruned session interrupt failed: %s", exc)
+
+                task.add_done_callback(_on_done)
+                return
+        sess.state = StreamState.CLOSED
 
     async def close_all(self) -> None:
         """Shut down all active/parked sessions, cancel timers, and unregister cleanly on disconnect."""

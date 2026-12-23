@@ -1674,7 +1674,8 @@ class TestTurnIsolationAndAdapterStreaming(unittest.IsolatedAsyncioTestCase):
         )
         with patch("hermes_feishu_card2.card_stream.asyncio.sleep", side_effect=_no_sleep):
             ok = await session_fail.handle_frame("Will fallback", finalize=False)
-            self.assertFalse(ok)
+            # Mid-stream degrade defers delivery to finalize; False would make core re-send the answer.
+            self.assertTrue(ok)
             self.assertEqual(session_fail.state, StreamState.FALLBACK_STATIC)
             await session_fail.handle_frame("Will fallback", finalize=True)
             self.assertTrue(session_fail._used_fallback_static)

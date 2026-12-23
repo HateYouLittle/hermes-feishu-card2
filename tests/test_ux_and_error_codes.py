@@ -161,12 +161,13 @@ class TestCR08InterruptAndSequenceRetry(unittest.IsolatedAsyncioTestCase):
         batch_calls = [c for c in tr.calls if c.get("uri") == "/open-apis/cardkit/v1/cards/:card_id/batch_update"]
         self.assertEqual(len(batch_calls), 2)
         self.assertGreaterEqual(batch_calls[1]["body"]["sequence"], batch_calls[0]["body"]["sequence"] + 10)
-        self.assertNotEqual(batch_calls[1]["body"]["uuid"], batch_calls[0]["body"]["uuid"])
+        # One logical write keeps one uuid across replays so CardKit can dedupe it.
+        self.assertEqual(batch_calls[1]["body"]["uuid"], batch_calls[0]["body"]["uuid"])
 
         settings_calls = [c for c in tr.calls if c.get("uri") == "/open-apis/cardkit/v1/cards/:card_id/settings"]
         self.assertEqual(len(settings_calls), 2)
         self.assertGreaterEqual(settings_calls[1]["body"]["sequence"], settings_calls[0]["body"]["sequence"] + 10)
-        self.assertNotEqual(settings_calls[1]["body"]["uuid"], settings_calls[0]["body"]["uuid"])
+        self.assertEqual(settings_calls[1]["body"]["uuid"], settings_calls[0]["body"]["uuid"])
 
 
 class TestCR09MentionsAndBotMentioned(unittest.TestCase):
