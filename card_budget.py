@@ -22,7 +22,18 @@ ELEMENT_ID_RE = re.compile(r"^[a-zA-Z][a-zA-Z0-9_]{0,19}$")
 _FENCE_LINE_RE = re.compile(r"^([ \t]*)(`{3,}|~{3,})([^\n]*)$")
 # Match both multi-column (| a | b |) and single-column (| --- |) GFM pipe table separator rows,
 # requiring at least one pipe so plain horizontal rules (`---`) never match.
-_TABLE_SEP_RE = re.compile(r"^(?=.*\|)\s*\|?\s*:?-{1,}:?\s*(?:\|\s*:?-{1,}:?\s*)*\|?\s*$")
+# Applied to the stripped line after a character-set precheck: no leading/trailing ``\s*`` pair
+# left to backtrack over, so long whitespace runs stay linear.
+_TABLE_SEP_RE = re.compile(r"\|?\s*:?-+:?\s*(?:\|\s*:?-+:?\s*)*\|?")
+_TABLE_SEP_FORBIDDEN_RE = re.compile(r"[^|:\-\s]")
+
+
+def _is_table_separator(line: str) -> bool:
+    """True for a GFM pipe-table separator row (``| --- | :-: |``), never a bare ``---`` rule."""
+    stripped = line.strip()
+    if "|" not in stripped or "-" not in stripped or _TABLE_SEP_FORBIDDEN_RE.search(stripped):
+        return False
+    return _TABLE_SEP_RE.fullmatch(stripped) is not None
 _HEADING_RE = re.compile(r"^#{1,6}\s+")
 
 
@@ -141,7 +152,7 @@ def _format_table_as_code_block(table_lines: list[str]) -> list[str]:
     """Convert raw Markdown pipe-table lines into a breakout-proof aligned ``text`` fenced code block."""
     rows: list[list[str]] = []
     for idx, line in enumerate(table_lines):
-        if idx == 1 and _TABLE_SEP_RE.match(line):
+        if idx == 1 and _is_table_separator(line):
             continue
         rows.append(_split_table_row(line))
 
@@ -174,7 +185,7 @@ def _is_table_header_pair(lines: list[str], idx: int) -> bool:
         return False
     first = lines[idx]
     second = lines[idx + 1]
-    return "|" in first and bool(_TABLE_SEP_RE.match(second))
+    return "|" in first and _is_table_separator(second)
 
 
 def degrade_excess_tables(markdown_text: str, max_tables: int = MAX_CARD_TABLES) -> str:

@@ -10,7 +10,7 @@ from typing import Any, Callable, Optional
 
 from gateway.platforms._shared import DeliveryOutcome, request_never_left, send_error
 
-from .card_budget import split_markdown_for_cards
+from .card_budget import measure_cardkit_create_bytes, split_markdown_for_cards
 from .card_builder import build_cron_card
 from .config import DEFAULT_LANGUAGE, normalize_language, resolve_credentials
 from .i18n import t
@@ -53,7 +53,7 @@ async def standalone_send(
     message: str,
     *,
     thread_id: Optional[str] = None,
-    media_files: Optional[list[str]] = None,
+    media_files: Optional[list[Any]] = None,
     force_document: bool = False,
     transport: Optional[FeishuTransport] = None,
     language: Optional[str] = None,
@@ -107,7 +107,10 @@ async def standalone_send(
                 probe_title = t("standalone_cont_title", lang, title=title, idx=99, total=99)
                 return build_cron_card(probe_title, chunk_md, status=status, lang=lang)
 
-            chunks = split_markdown_for_cards(message, card_factory=_cron_card_factory)
+            # Card JSON is embedded as a string in the request body: measure the double-escaped size.
+            chunks = split_markdown_for_cards(
+                message, card_factory=_cron_card_factory, size_fn=measure_cardkit_create_bytes
+            )
             for idx, chunk in enumerate(chunks):
                 chunk_title = (
                     title
@@ -136,7 +139,13 @@ async def standalone_send(
         media_list = list(media_files or ())
         if media_list:
             tr.ensure_client()
-        for raw_path in media_list:
+        for raw_item in media_list:
+            # Core passes ``(path, is_voice)`` descriptors; bare path strings stay supported.
+            is_voice = False
+            raw_path: Any = raw_item
+            if isinstance(raw_item, (tuple, list)):
+                raw_path = raw_item[0] if raw_item else ""
+                is_voice = bool(raw_item[1]) if len(raw_item) > 1 else False
             raw_str = str(raw_path or "").strip()
             path = Path(raw_str) if raw_str else Path("")
             if not raw_str or not path.is_file():
@@ -174,7 +183,7 @@ async def standalone_send(
                         return outcome.failure(
                             send_error(f"Feishu error {res.code}: {res.msg}", nothing_sent=False)
                         )
-                elif not force_document and suffix in _AUDIO_EXTS:
+                elif not force_document and (suffix in _AUDIO_EXTS or is_voice):
                     send_path, cleanup_temp = await asyncio.to_thread(prepare_opus_voice_file, path)
                     out_err = check_outbound_file_size(send_path, max_bytes=MAX_FEISHU_FILE_BYTES, label="audio")
                     if out_err:

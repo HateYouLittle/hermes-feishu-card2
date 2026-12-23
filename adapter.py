@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
+import hashlib
 import json
 import logging
 import re
@@ -35,7 +36,7 @@ from .card_actions import (
     ActiveVaultCodeState,
     CardActionRouter,
 )
-from .card_budget import split_markdown_for_cards
+from .card_budget import measure_cardkit_create_bytes, split_markdown_for_cards
 from .card_builder import (
     build_approval_card,
     build_choice_picker_card,
@@ -111,6 +112,19 @@ def _make_send_result(**kwargs: Any) -> SendResult:
     return SendResult(**filtered)
 
 
+# Transport exceptions after the request body was (possibly) delivered: a blind resend may duplicate.
+_OUTCOME_UNKNOWN_ERRORS = frozenset({"ReadTimeout", "WriteTimeout"})
+# Connection never established: nothing reached Feishu, a resend is safe.
+_NEVER_SENT_ERRORS = frozenset({"ConnectTimeout", "ConnectError", "PoolTimeout"})
+# A retry after an ambiguous/retryable failure (exception, 5xx, 429) within this window reuses its
+# Feishu request ``uuid`` so the server dedupes it. Successful sends and terminal business errors evict
+# the entry immediately, so a legitimately repeated identical message still posts.
+_SEND_UUID_REUSE_WINDOW_S = 180.0
+_SEND_UUID_CACHE_MAX = 512
+# How many other known in-topic messages to try when a reply anchor was recalled.
+_MAX_ANCHOR_FALLBACKS = 3
+
+
 def _classify_feishu_send_error(
     code: int = 0,
     msg: str = "",
@@ -120,6 +134,12 @@ def _classify_feishu_send_error(
     """Map Feishu OpenAPI errors or transport exceptions to ``(error_kind, retryable)``."""
     lowered = f"{msg or ''} {exc or ''}".lower()
     if exc is not None:
+        exc_names = {cls.__name__ for cls in type(exc).__mro__}
+        if exc_names & _OUTCOME_UNKNOWN_ERRORS:
+            # The request left the client; Feishu may already have created the message.
+            return "transient", False
+        if exc_names & _NEVER_SENT_ERRORS:
+            return "transient", True
         if isinstance(exc, (TimeoutError, ConnectionError, OSError)) or any(
             tok in lowered for tok in ("timeout", "timed out", "connection", "reset", "temporarily", "502", "503", "504")
         ):
@@ -179,7 +199,14 @@ def _make_send_error_result(
     if retryable_override is not None:
         retryable = retryable_override
     if error is None:
-        error = str(exc) if exc is not None else f"Feishu error {code}: {msg}"
+        if exc is not None:
+            exc_name = type(exc).__name__
+            exc_msg = str(exc)
+            # Core's _is_timeout_error checks the error string for "readtimeout"/"writetimeout";
+            # bare httpx.ReadTimeout("") / WriteTimeout("") have an empty message.
+            error = exc_msg if exc_name in exc_msg else (f"{exc_name}: {exc_msg}" if exc_msg else exc_name)
+        else:
+            error = f"Feishu error {code}: {msg}"
     return _make_send_result(
         success=False,
         error=error,
@@ -698,6 +725,45 @@ class FeishuCard2Adapter(BasePlatformAdapter):
             while len(self._message_threads) > self._max_thread_cache:
                 self._message_threads.popitem(last=False)
 
+    def _known_thread_anchors(self, thread_id: Optional[str], exclude: Any = ()) -> list[str]:
+        """Real ``om_`` messages known to sit inside ``thread_id``: the root first, then newest."""
+        tid = str(thread_id or "").strip()
+        if not tid:
+            return []
+        out: list[str] = [tid] if _is_valid_message_id(tid) else []
+        with self._cache_lock:
+            out.extend(mid for mid, t_id in reversed(self._message_threads.items()) if t_id == tid)
+        skip = {str(x).strip() for x in exclude if x}
+        return [m for m in dict.fromkeys(out) if _is_valid_message_id(m) and m not in skip]
+
+    @staticmethod
+    def _logical_send_key(*parts: Any) -> str:
+        return hashlib.sha256("\x1f".join(str(p or "") for p in parts).encode("utf-8")).hexdigest()
+
+    def _logical_send_uuid(self, *parts: Any) -> str:
+        """Feishu request ``uuid`` reused for retries of an ambiguously failed message."""
+        key = self._logical_send_key(*parts)
+        now = time.monotonic()
+        with self._cache_lock:
+            cache = self.__dict__.setdefault("_send_uuid_cache", OrderedDict())
+            hit = cache.get(key)
+            if hit is not None and now - hit[1] <= _SEND_UUID_REUSE_WINDOW_S:
+                return hit[0]
+            value = str(uuid.uuid4())
+            cache[key] = (value, now)
+            cache.move_to_end(key)
+            while len(cache) > _SEND_UUID_CACHE_MAX:
+                cache.popitem(last=False)
+            return value
+
+    def _evict_logical_send_uuid(self, *parts: Any) -> None:
+        """Drop a cached ``uuid`` so a future identical message is not deduplicated by Feishu."""
+        key = self._logical_send_key(*parts)
+        with self._cache_lock:
+            cache = self.__dict__.get("_send_uuid_cache")
+            if cache:
+                cache.pop(key, None)
+
     def lookup_thread_for_reply(self, reply_to: Optional[str], explicit_thread_id: Optional[str] = None) -> Optional[str]:
         if explicit_thread_id:
             return explicit_thread_id
@@ -1109,10 +1175,30 @@ class FeishuCard2Adapter(BasePlatformAdapter):
                 if not thread_id:
                     thread_id = self.lookup_thread_for_reply(reply_to, meta.get("thread_id"))
 
-        chunks = split_markdown_for_cards(content or "")
+        lang = self.behavior_settings.language
+        template = str(meta.get("template") or "blue")
+
+        def _static_card_factory(chunk_md: str) -> dict[str, Any]:
+            # Worst-case probe (continuation title + footer) so every chunk fits once embedded.
+            probe_title = t("static_cont_title", lang, idx=99, total=99)
+            return build_static_card(
+                chunk_md,
+                title=probe_title if not meta.get("title") else f"{meta.get('title')} {probe_title}",
+                template=template,
+                footer_note=footer or None,
+                summary=chunk_md[:60],
+                prepare_markdown=False,
+            )
+
+        # The card JSON rides as a string inside the request body, so quotes/backslashes are
+        # escaped twice; measure that real envelope, not the bare card dict.
+        chunks = split_markdown_for_cards(
+            content or "",
+            card_factory=_static_card_factory,
+            size_fn=measure_cardkit_create_bytes,
+        )
         sent_msg_ids: list[str] = []
         last_raw: Any = None
-        lang = self.behavior_settings.language
         for idx, chunk in enumerate(chunks):
             title = (
                 t("static_cont_title", lang, idx=idx + 1, total=len(chunks))
@@ -1375,24 +1461,66 @@ class FeishuCard2Adapter(BasePlatformAdapter):
             )
             if not res.ok:
                 err_kind, _retryable = _classify_feishu_send_error(res.code, res.msg)
-                if err_kind == "not_found" and (_is_valid_message_id(reply_to) or _is_valid_message_id(thread_id)):
-                    logger.warning(
-                        "[feishu_card2] Reply anchor not found (code=%s msg=%s), falling back to direct send in chat=%s",
-                        res.code,
-                        res.msg,
-                        chat_id,
-                    )
-                    effective_reply_to = None
-                    effective_thread_id = None
-                    effective_reply_in_thread = False
-                    res = await self._dispatch_outbound(
-                        chat_id=chat_id,
-                        msg_type="interactive",
-                        content=card_json,
-                        reply_to=None,
-                        reply_in_thread=False,
-                        thread_id=None,
-                    )
+                first_anchor = (
+                    reply_to
+                    if _is_valid_message_id(reply_to)
+                    else (thread_id if _is_valid_message_id(thread_id) else next(iter(self._known_thread_anchors(thread_id)), None))
+                )
+                if err_kind == "not_found" and first_anchor:
+                    # A topic group has no "create inside topic" API: before degrading to a create
+                    # (a NEW top-level topic), reply to another real message known in the same topic.
+                    topic_id = thread_id or self.lookup_thread_for_reply(reply_to)
+                    tried = {first_anchor}
+                    recovered = False
+                    for alt_anchor in self._known_thread_anchors(topic_id, exclude=tried)[:_MAX_ANCHOR_FALLBACKS]:
+                        logger.warning(
+                            "[feishu_card2] Reply anchor not found (code=%s msg=%s), retrying via topic anchor %s",
+                            res.code,
+                            res.msg,
+                            alt_anchor,
+                        )
+                        tried.add(alt_anchor)
+                        res = await self._dispatch_outbound(
+                            chat_id=chat_id,
+                            msg_type="interactive",
+                            content=card_json,
+                            reply_to=alt_anchor,
+                            reply_in_thread=True,
+                            thread_id=topic_id,
+                        )
+                        if res.ok:
+                            recovered = True
+                            effective_reply_to = alt_anchor
+                            effective_thread_id = topic_id
+                            effective_reply_in_thread = True
+                            break
+                        err_kind, _retryable = _classify_feishu_send_error(res.code, res.msg)
+                        if err_kind != "not_found":
+                            effective_reply_to = alt_anchor
+                            effective_thread_id = topic_id
+                            effective_reply_in_thread = True
+                            recovered = True
+                            break
+                    if not recovered:
+                        logger.warning(
+                            "[feishu_card2] Reply anchor not found (code=%s msg=%s) and no other known anchor in "
+                            "topic=%s; falling back to direct send in chat=%s",
+                            res.code,
+                            res.msg,
+                            topic_id,
+                            chat_id,
+                        )
+                        effective_reply_to = None
+                        effective_thread_id = None
+                        effective_reply_in_thread = False
+                        res = await self._dispatch_outbound(
+                            chat_id=chat_id,
+                            msg_type="interactive",
+                            content=card_json,
+                            reply_to=None,
+                            reply_in_thread=False,
+                            thread_id=None,
+                        )
                     if not res.ok:
                         err_kind, _retryable = _classify_feishu_send_error(res.code, res.msg)
                 if not res.ok and err_kind in {"bad_format", "too_long", "unknown"}:
@@ -1440,21 +1568,46 @@ class FeishuCard2Adapter(BasePlatformAdapter):
             if _is_valid_message_id(reply_to)
             else (thread_id.strip() if _is_valid_message_id(thread_id) else None)
         )
+        force_in_thread = False
+        if anchor is None and thread_id:
+            # ``omt_`` topic ids cannot be a create receiver; reply to a known in-topic message instead.
+            known = self._known_thread_anchors(thread_id)
+            if known:
+                anchor = known[0]
+                force_in_thread = True
+        # Reuse the uuid only across retries of an ambiguous failure (transport exception,
+        # 5xx or 429). Success and terminal business errors evict it so an intentional repeat posts.
+        cache_parts = (chat_id, anchor, msg_type, content)
+        req_uuid = self._logical_send_uuid(*cache_parts)
         if anchor is not None:
             res = await self.transport.reply_message(
                 anchor,
                 msg_type,
                 content,
-                reply_in_thread=bool(reply_in_thread or _is_valid_message_id(thread_id)),
+                reply_in_thread=bool(reply_in_thread or force_in_thread or _is_valid_message_id(thread_id)),
+                req_uuid=req_uuid,
             )
         else:
+            if thread_id:
+                logger.warning(
+                    "[feishu_card2] No known reply anchor for topic=%s; sending to chat=%s directly",
+                    thread_id,
+                    chat_id,
+                )
             receive_id_type = "open_id" if chat_id.startswith("ou_") else "chat_id"
             res = await self.transport.send_message(
                 chat_id,
                 msg_type,
                 content,
                 receive_id_type=receive_id_type,
+                req_uuid=req_uuid,
             )
+        if res.ok:
+            self._evict_logical_send_uuid(*cache_parts)
+        else:
+            _err_kind, retryable = _classify_feishu_send_error(res.code, res.msg)
+            if not retryable:
+                self._evict_logical_send_uuid(*cache_parts)
         if res.ok and thread_id:
             out_msg_id = str(res.data.get("message_id") or "").strip()
             if out_msg_id:
