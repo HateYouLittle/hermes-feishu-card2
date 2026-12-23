@@ -299,6 +299,7 @@ hermes gateway setup
 - `FEISHU_CARD2_APP_ID` / `FEISHU_CARD2_APP_SECRET`
 - `FEISHU_CARD2_DOMAIN`（`feishu` 或 `lark`）
 - `FEISHU_CARD2_ALLOWED_USERS` / `FEISHU_CARD2_ALLOW_ALL_USERS` / `FEISHU_CARD2_GROUP_ALLOWED_CHATS`
+  - `FEISHU_CARD2_ALLOW_ALL_USERS` 只放开私聊（仅认 `true`/`1`/`yes`）；群聊/话题群仍须命中 `FEISHU_CARD2_GROUP_ALLOWED_CHATS` 或 `FEISHU_CARD2_ALLOWED_USERS`，否则丢弃
 - `FEISHU_CARD2_HOME_CHANNEL`（用于 `hermes cron run` 与 `hermes send --deliver feishu_card2`）
 
 ### 2. 调整插件卡片开关（`config_schema`）

@@ -48,7 +48,7 @@ optional_env:
     prompt: "Allowed user open_ids"
     password: false
   - name: FEISHU_CARD2_ALLOW_ALL_USERS
-    description: "Allow all direct-message users (true/false; defaults to false)"
+    description: "Allow all direct-message users (true/1/yes; defaults to false). DM-only: group/topic chats still require FEISHU_CARD2_GROUP_ALLOWED_CHATS or FEISHU_CARD2_ALLOWED_USERS"
     prompt: "Allow all DM users (true/false)"
     password: false
   - name: FEISHU_CARD2_GROUP_ALLOWED_CHATS

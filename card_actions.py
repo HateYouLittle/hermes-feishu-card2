@@ -329,7 +329,10 @@ class CardActionRouter:
     def _has_cached_chat_type(self, chat_id: str) -> bool:
         has_cached_fn = getattr(self._adapter, "has_cached_chat_type", None)
         if callable(has_cached_fn):
-            return bool(has_cached_fn(chat_id))
+            try:
+                return bool(has_cached_fn(chat_id))
+            except Exception:  # noqa: BLE001 - __new__ adapters may lack cache attrs
+                return False
         return chat_id in getattr(self._adapter, "_chat_types", {})
 
     def remember_approval(
@@ -465,11 +468,76 @@ class CardActionRouter:
             return str(lookup(cid, default="group") or "group")
         return "group" if cid.startswith("oc_") else "dm"
 
+    def _resolve_cold_card_chat_type(self, chat_id: str) -> str | None:
+        """Resolve an uncached ``oc_*`` chat's type via ``get_chat_info`` (bounded, non-deadlocking).
+
+        Card callbacks run on the WS thread while ``get_chat_info`` is async. Off the main loop
+        thread we await it via ``run_coroutine_threadsafe`` (or ``asyncio.run`` in sync unit tests
+        with no main loop). On a running loop thread we never block; callers then fail closed.
+        """
+        cid = str(chat_id or "").strip()
+        if not cid.startswith("oc_") or self._has_cached_chat_type(cid):
+            return None
+        get_info = getattr(self._adapter, "get_chat_info", None)
+        if not callable(get_info):
+            return None
+
+        async def _fetch() -> str | None:
+            try:
+                info = await asyncio.wait_for(get_info(cid), timeout=1.5)
+            except Exception as exc:  # noqa: BLE001 - REST lookup failure falls back to fail-closed
+                logger.debug("[feishu_card2] Cold-start card chat_type lookup failed for %s: %s", cid, exc)
+                return None
+            if not isinstance(info, dict):
+                return None
+            raw = str(info.get("type") or "").strip().lower()
+            if raw in {"dm", "p2p"}:
+                normalized = "dm"
+            elif raw == "group":
+                normalized = "group"
+            elif any(tok in raw for tok in ("forum", "topic", "thread")):
+                normalized = "forum"
+            else:
+                return None
+            remember = getattr(self._adapter, "remember_chat_type", None)
+            if callable(remember):
+                try:
+                    remember(cid, normalized)
+                except Exception as exc:  # noqa: BLE001 - cache write must not fail resolution
+                    logger.debug("[feishu_card2] remember_chat_type(%s) failed: %s", cid, exc)
+            return normalized
+
+        try:
+            asyncio.get_running_loop()
+            return None
+        except RuntimeError:
+            pass
+        loop = self._get_open_main_loop()
+        fut = None
+        try:
+            if loop is not None:
+                fut = asyncio.run_coroutine_threadsafe(_fetch(), loop)
+                return fut.result(timeout=2.0)
+            return asyncio.run(_fetch())
+        except Exception as exc:  # noqa: BLE001 - any lookup error fails closed to group check
+            if fut is not None:
+                fut.cancel()
+            logger.debug("[feishu_card2] Cold-start card chat_type resolution failed for %s: %s", cid, exc)
+            return None
+
     def _is_actor_admitted(self, clicker_id: str, chat_id: str, chat_type: Optional[str] = None) -> bool:
         """Check adapter-level admission / allowlists (fail-closed, unified with inbound authz)."""
-        if not clicker_id:
+        if not clicker_id or not str(chat_id or "").strip():
             return False
-        resolved_type = chat_type or self._resolve_chat_type(chat_id)
+        cid = str(chat_id).strip()
+        explicit = str(chat_type or "").strip().lower()
+        if not explicit and cid.startswith("oc_") and not self._has_cached_chat_type(cid):
+            # Cold-start oc_* chat (post-restart / LRU miss): _resolve_chat_type would guess "group"
+            # and reject DM card clicks under allow_all_users=true. Resolve the real chat_type
+            # first (caches it for downstream handlers); fall back to fail-closed "group" on error.
+            resolved_type = self._resolve_cold_card_chat_type(cid) or "group"
+        else:
+            resolved_type = explicit or self._resolve_chat_type(cid)
         auth_fn = getattr(self._adapter, "_is_inbound_fetch_authorized", None)
         if callable(auth_fn):
             return bool(

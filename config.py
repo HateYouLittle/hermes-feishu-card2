@@ -66,6 +66,9 @@ logger = logging.getLogger(__name__)
 
 _TRUTHY = frozenset({"1", "true", "yes", "on"})
 _FALSY = frozenset({"0", "false", "no", "off"})
+# Admission switches must match Hermes core authz (``gateway.authz_mixin._TRUTHY``): core reads the
+# same env var, so "on" enabling it here but not in core would split the verdict.
+_ADMISSION_TRUTHY = frozenset({"true", "1", "yes"})
 _LOOPBACK_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
 
 PLATFORM_HINT = (
@@ -87,6 +90,15 @@ def parse_bool(value: Any, default: bool = False) -> bool:
     if token in _FALSY:
         return False
     return default
+
+
+def parse_admission_bool(value: Any) -> bool:
+    """Parse an access-control switch with the core truthy set only (``true``/``1``/``yes``)."""
+    if isinstance(value, bool):
+        return value
+    if value is None:
+        return False
+    return str(value).strip().lower() in _ADMISSION_TRUTHY
 
 
 def parse_csv_list(value: Any) -> list[str]:
@@ -273,7 +285,7 @@ def resolve_credentials(config: Any = None) -> FeishuCard2Credentials:
     domain = normalize_domain(extra_or_secret(extra, "domain", ENV_DOMAIN, DEFAULT_DOMAIN))
     home_channel = str(extra_or_secret(extra, "home_channel", ENV_HOME_CHANNEL, "") or "").strip()
     allowed_users = parse_csv_list(extra_or_secret(extra, "allowed_users", ENV_ALLOWED_USERS, []))
-    allow_all_users = parse_bool(extra_or_secret(extra, "allow_all_users", ENV_ALLOW_ALL_USERS, False), False)
+    allow_all_users = parse_admission_bool(extra_or_secret(extra, "allow_all_users", ENV_ALLOW_ALL_USERS, False))
     group_allowed_chats = parse_csv_list(
         extra_or_secret(extra, "group_allowed_chats", ENV_GROUP_ALLOWED_CHATS, [])
     )
@@ -389,7 +401,7 @@ def env_enablement() -> dict[str, Any]:
         (ENV_APP_SECRET, "app_secret", None),
         (ENV_DOMAIN, "domain", lambda v: normalize_domain(v)),
         (ENV_ALLOWED_USERS, "allowed_users", parse_csv_list),
-        (ENV_ALLOW_ALL_USERS, "allow_all_users", lambda v: parse_bool(v, False)),
+        (ENV_ALLOW_ALL_USERS, "allow_all_users", parse_admission_bool),
         (ENV_GROUP_ALLOWED_CHATS, "group_allowed_chats", parse_csv_list),
     )
     return seed_extra_from_env(spec, home_env=ENV_HOME_CHANNEL)

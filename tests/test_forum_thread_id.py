@@ -63,6 +63,8 @@ class ForumThreadIdUnificationTest(unittest.IsolatedAsyncioTestCase):
         adp._bot_mentioned = MagicMock(return_value=mentioned)
         adp._is_inbound_fetch_authorized = MagicMock(return_value=auth_ok)
         adp.get_chat_info = AsyncMock(return_value={"type": "forum" if forum else "group"})
+        # Canonicalization uses the strict lookup (None on failure); route it to the same mock.
+        adp._fetch_chat_info_strict = lambda chat_id: adp.get_chat_info(chat_id)
         adp._extract_inbound_text = MagicMock(return_value=("hi", adapter_mod.MessageType.TEXT, []))
         adp._collect_inbound_media = AsyncMock(return_value=([], [], []))
         adp._fetch_quoted_message_context = AsyncMock(return_value=("", "", False))
