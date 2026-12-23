@@ -3467,15 +3467,17 @@ class CardStreamManager:
                             await self._flush_stale_pending_final(key, caller_key=caller_key)
                         else:
                             self._cancel_pending_final_timer(key)
-                        self._pending_final_cards[key] = session
-                        self._schedule_pending_final_fallback(key, session)
-                        logger.info(
-                            "[feishu_card2] Parked stream card (%s) for final-send adoption (chat=%s, thread=%s)",
-                            session.card_id,
-                            chat_id,
-                            thread_id or "",
-                        )
-                        return True
+                        post_owner = self._pending_final_cards.get(key)
+                        if post_owner is None or post_owner is session or not _owned_by_other(post_owner, caller_key):
+                            self._pending_final_cards[key] = session
+                            self._schedule_pending_final_fallback(key, session)
+                            logger.info(
+                                "[feishu_card2] Parked stream card (%s) for final-send adoption (chat=%s, thread=%s)",
+                                session.card_id,
+                                chat_id,
+                                thread_id or "",
+                            )
+                            return True
                     # Another session owns the parked slot on this shared route: leave its card
                     # and timer intact and finalize our card directly below instead of evicting it.
 

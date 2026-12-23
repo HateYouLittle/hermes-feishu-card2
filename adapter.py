@@ -1784,14 +1784,16 @@ class FeishuCard2Adapter(BasePlatformAdapter):
         runner = getattr(self, "gateway_runner", None)
         if store is None and runner is not None:
             profile_store_fn = getattr(runner, "_pairing_store_for", None)
+            looked_up_via_profile_fn = False
             if callable(profile_store_fn):
                 try:
                     source = self.build_source(chat_id="oc_pairing_check", chat_type="group", user_id=uid)
                     store = profile_store_fn(source)
+                    looked_up_via_profile_fn = True
                 except Exception as exc:  # noqa: BLE001 - profile store lookup is best-effort
                     logger.debug("[feishu_card2] runner pairing store lookup failed: %s", exc)
                     store = None
-            if store is None:
+            if store is None and not looked_up_via_profile_fn:
                 profile = getattr(self, "_owner_profile", None)
                 per_profile = getattr(runner, "pairing_stores", None)
                 if profile and isinstance(per_profile, dict):
@@ -1814,7 +1816,8 @@ class FeishuCard2Adapter(BasePlatformAdapter):
 
         With the switch on, group/topic traffic is admitted the way core admits groups when
         ``allow_all`` is off: plugin ``group_allowed_chats`` / ``allowed_users``, core's global
-        ``GATEWAY_ALLOW_ALL_USERS`` / ``GATEWAY_ALLOWED_USERS``, or an approved pairing-store entry.
+        ``GATEWAY_ALLOWED_USERS``, an approved pairing-store entry, or ``GATEWAY_ALLOW_ALL_USERS``
+        as a fallback only when no explicit allowlist is configured.
         With the switch off core's own verdict already applies, so this returns True.
         """
         creds = self._admission_credentials()
@@ -1826,13 +1829,16 @@ class FeishuCard2Adapter(BasePlatformAdapter):
             return True
         if sender_open_id and ("*" in users or sender_open_id in users):
             return True
-        global_allow_all = get_scoped_secret("GATEWAY_ALLOW_ALL_USERS", "")
-        if str(global_allow_all or "").strip().lower() in {"true", "1", "yes"}:
-            return True
         global_users = parse_csv_list(get_scoped_secret("GATEWAY_ALLOWED_USERS", "") or "")
         if sender_open_id and ("*" in global_users or sender_open_id in global_users):
             return True
-        return self._is_sender_pairing_approved(sender_open_id)
+        if self._is_sender_pairing_approved(sender_open_id):
+            return True
+        if not (chats or users or global_users):
+            global_allow_all = get_scoped_secret("GATEWAY_ALLOW_ALL_USERS", "")
+            if str(global_allow_all or "").strip().lower() in {"true", "1", "yes"}:
+                return True
+        return False
 
     def _is_pending_clarify_reply(
         self, *, chat_id: str, chat_type: str, sender_open_id: str, thread_id: Optional[str]

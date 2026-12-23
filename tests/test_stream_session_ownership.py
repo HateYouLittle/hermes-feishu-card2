@@ -423,7 +423,9 @@ class CatalogRule9AndSessionEnvTest(unittest.TestCase):
     def test_current_session_key_uses_public_api_and_ignores_env_mirror_after_clear(self):
         import os
         import subprocess
+        import gateway
 
+        hermes_root = str(Path(gateway.__file__).resolve().parents[1])
         code = (
             "import importlib.util, os, sys\n"
             f"root = {str(ROOT)!r}\n"
@@ -442,7 +444,7 @@ class CatalogRule9AndSessionEnvTest(unittest.TestCase):
         )
         env = dict(os.environ)
         env["PYTHONPATH"] = os.pathsep.join(
-            p for p in ["/home/yanyiguang/.hermes/hermes-agent", env.get("PYTHONPATH", "")] if p
+            p for p in [hermes_root, env.get("PYTHONPATH", "")] if p
         )
         proc = subprocess.run(
             [sys.executable, "-c", code], capture_output=True, text=True, env=env, timeout=30, check=False,

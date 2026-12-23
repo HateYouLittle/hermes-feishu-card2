@@ -467,6 +467,23 @@ class AllowAllColdDmCardTest(_EnvCase):
         ok = await asyncio.to_thread(a._action_router._is_actor_admitted, "ou_any", "oc_dm_unknown")
         self.assertFalse(ok)
 
+    def test_cold_oc_dm_transient_failure_does_not_poison_cache(self):
+        tr = FakeCardKitTransport()
+        tr.get_chat_info = AsyncMock(
+            side_effect=[
+                FeishuApiResult(ok=False, code=99991400, msg="rate limited"),
+                FeishuApiResult(ok=True, code=0, data={"chat_mode": "p2p", "name": "DM"}),
+            ]
+        )
+        a = self._make_allow_all(tr)
+        # First click hits transient REST failure: fails closed without caching "group".
+        self.assertFalse(a._action_router._is_actor_admitted("ou_anyone", "oc_dm_flaky"))
+        self.assertFalse(a.has_cached_chat_type("oc_dm_flaky"))
+        # Next click retries REST, learns "dm", caches it, and admits the user.
+        self.assertTrue(a._action_router._is_actor_admitted("ou_anyone", "oc_dm_flaky"))
+        self.assertEqual(a.lookup_chat_type("oc_dm_flaky"), "dm")
+        self.assertEqual(tr.get_chat_info.await_count, 2)
+
     def test_new_adapter_credentials_do_not_read_host_allow_all_env(self):
         from hermes_feishu_card2.config import FeishuCard2Credentials
 
@@ -528,6 +545,23 @@ class AllowAllCoreAuthzRespectedTest(_EnvCase):
         self.assertTrue(a._is_sender_pairing_approved("ou_p1"))
         store.is_approved.return_value = False
         self.assertFalse(a._is_sender_pairing_approved("ou_p1"))
+
+    def test_gateway_allow_all_users_does_not_override_explicit_allowlist(self):
+        os.environ["GATEWAY_ALLOW_ALL_USERS"] = "true"
+        os.environ["FEISHU_CARD2_ALLOWED_USERS"] = "ou_explicit"
+        a = self._make()
+        self.assertTrue(a._allow_all_group_admitted("ou_explicit", "oc_unlisted"))
+        self.assertFalse(a._allow_all_group_admitted("ou_stranger", "oc_unlisted"))
+
+    def test_profile_pairing_store_none_does_not_fallback_to_primary_store(self):
+        a = self._make()
+        primary_store = SimpleNamespace(is_approved=MagicMock(return_value=True))
+        a.gateway_runner = SimpleNamespace(
+            _pairing_store_for=MagicMock(return_value=None),
+            pairing_store=primary_store,
+        )
+        self.assertFalse(a._is_sender_pairing_approved("ou_primary_user"))
+        primary_store.is_approved.assert_not_called()
 
 
 if __name__ == "__main__":

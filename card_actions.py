@@ -478,7 +478,16 @@ class CardActionRouter:
         cid = str(chat_id or "").strip()
         if not cid.startswith("oc_") or self._has_cached_chat_type(cid):
             return None
-        get_info = getattr(self._adapter, "get_chat_info", None)
+        # Prefer _fetch_chat_info_strict on real adapters so transient REST failures return None
+        # rather than caching get_chat_info()'s fail-closed "group" fallback for a real DM.
+        strict_fetch = getattr(self._adapter, "_fetch_chat_info_strict", None)
+        instance_dict = getattr(self._adapter, "__dict__", None)
+        has_custom_get_info = isinstance(instance_dict, dict) and "get_chat_info" in instance_dict
+        get_info = (
+            getattr(self._adapter, "get_chat_info", None)
+            if has_custom_get_info or not callable(strict_fetch)
+            else strict_fetch
+        )
         if not callable(get_info):
             return None
 
