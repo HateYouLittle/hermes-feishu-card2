@@ -56,7 +56,10 @@ _FEISHU_FILE_TYPE_MAP = {
 
 _CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f]")
 _SAFE_EXT_RE = re.compile(r"^\.[a-z0-9]{1,10}$")
-_MAX_FILENAME_CHARS = 240
+# Cached names become ``doc_<12hex>_<name>``; ext4 caps a path component at 255 *bytes*, so budget
+# the sanitized name in UTF-8 bytes (CJK is 3 bytes/char) with headroom for the cache prefix.
+_MAX_FILENAME_BYTES = 200
+_MAX_FILENAME_CHARS = _MAX_FILENAME_BYTES  # backward-compatible alias (now a UTF-8 byte budget)
 
 
 _AUDIO_EXT_MIME_MAP = {
@@ -118,8 +121,17 @@ def _sniff_audio_ext_and_mime(data: bytes) -> Optional[tuple[str, str]]:
     return None
 
 
-def _safe_filename(file_name: Optional[str], fallback: str, *, max_len: int = _MAX_FILENAME_CHARS) -> str:
-    """Return a sanitized single-segment filename, stripping traversal/control chars and capping length."""
+def _utf8_len(text: str) -> int:
+    return len(text.encode("utf-8", errors="surrogatepass"))
+
+
+def _truncate_utf8(text: str, max_bytes: int) -> str:
+    """Cut ``text`` to at most ``max_bytes`` UTF-8 bytes without splitting a multi-byte character."""
+    return text.encode("utf-8", errors="surrogatepass")[: max(max_bytes, 0)].decode("utf-8", errors="ignore")
+
+
+def _safe_filename(file_name: Optional[str], fallback: str, *, max_len: int = _MAX_FILENAME_BYTES) -> str:
+    """Return a sanitized single-segment filename, stripping traversal/control chars and capping UTF-8 bytes."""
     cleaned = _CONTROL_CHARS_RE.sub("", str(file_name or "")).strip()
     if not cleaned:
         return fallback
@@ -127,13 +139,14 @@ def _safe_filename(file_name: Optional[str], fallback: str, *, max_len: int = _M
     name = Path(cleaned).name.strip()
     if name in {"", ".", ".."}:
         return fallback
-    if max_len > 0 and len(name) > max_len:
+    if max_len > 0 and _utf8_len(name) > max_len:
         suffix = Path(name).suffix
-        if suffix and len(suffix) < max_len:
-            stem = name[: max_len - len(suffix)]
-            name = f"{stem}{suffix}" if stem else name[:max_len]
+        suffix_len = _utf8_len(suffix)
+        if suffix and suffix_len < max_len:
+            stem = _truncate_utf8(name[: -len(suffix)], max_len - suffix_len)
+            name = f"{stem}{suffix}" if stem else _truncate_utf8(name, max_len)
         else:
-            name = name[:max_len]
+            name = _truncate_utf8(name, max_len)
     return name
 
 
@@ -530,10 +543,9 @@ async def upload_image_bytes(transport: Any, data: bytes) -> Optional[str]:
         .build()
     )
     req = CreateImageRequest.builder().request_body(body).build()
-    if hasattr(client.im.v1.image, "acreate"):
-        resp = await client.im.v1.image.acreate(req)
-    else:
-        resp = await asyncio.to_thread(client.im.v1.image.create, req)
+    # Always run the sync SDK call in a worker thread: ``acreate`` still refreshes an expired tenant
+    # token with blocking ``requests`` inside the coroutine, which would stall the event loop.
+    resp = await asyncio.to_thread(client.im.v1.image.create, req)
     if not resp.success() or not getattr(resp, "data", None):
         logger.warning(
             "[feishu_card2] Image upload failed code=%s msg=%s",
@@ -561,16 +573,14 @@ async def upload_file_bytes(
     builder = (
         CreateFileRequestBody.builder()
         .file_type(file_type)
-        .file_name(_safe_filename(file_name, "attachment.bin", max_len=_MAX_FILENAME_CHARS))
+        .file_name(_safe_filename(file_name, "attachment.bin"))
         .file(io.BytesIO(data))
     )
     if duration_ms is not None and duration_ms > 0:
         builder = builder.duration(int(duration_ms))
     req = CreateFileRequest.builder().request_body(builder.build()).build()
-    if hasattr(client.im.v1.file, "acreate"):
-        resp = await client.im.v1.file.acreate(req)
-    else:
-        resp = await asyncio.to_thread(client.im.v1.file.create, req)
+    # Worker thread for the same reason as ``upload_image_bytes`` (SDK token refresh is blocking).
+    resp = await asyncio.to_thread(client.im.v1.file.create, req)
     if not resp.success() or not getattr(resp, "data", None):
         logger.warning(
             "[feishu_card2] File upload failed code=%s msg=%s",

@@ -1593,7 +1593,13 @@ class FeishuCard2Adapter(BasePlatformAdapter):
         merge_forward_media: list[MergeForwardMediaItem] = []
         if msg_type == "merge_forward":
             if fetch_allowed:
-                text, merge_forward_media = await self._expand_merge_forward(message_id)
+                try:
+                    text, merge_forward_media = await self._expand_merge_forward(message_id)
+                except Exception as exc:
+                    logger.warning(
+                        "[feishu_card2] merge_forward expansion failed msg=%s: %s", message_id, exc, exc_info=True
+                    )
+                    text, merge_forward_media = MERGE_FORWARD_FALLBACK_TEXT, []
             else:
                 logger.debug(
                     "[feishu_card2] Skipping merge_forward REST expansion for unauthorized sender=%s chat=%s msg=%s",
@@ -1613,7 +1619,13 @@ class FeishuCard2Adapter(BasePlatformAdapter):
                 and self.transport is not None
                 and text in {INTERACTIVE_CARD_UNAVAILABLE_TEXT, INTERACTIVE_CARD_GENERIC_TEXT}
             ):
-                refetched = await fetch_interactive_card_text(self.transport, message_id)
+                try:
+                    refetched = await fetch_interactive_card_text(self.transport, message_id)
+                except Exception as exc:
+                    logger.warning(
+                        "[feishu_card2] interactive card backfill failed msg=%s: %s", message_id, exc, exc_info=True
+                    )
+                    refetched = None
                 if refetched:
                     text = refetched
         if not text and msg_kind == MessageType.TEXT and not post_img_keys and not reply_to_message_id:

@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import http
 import inspect
+import io
 import json
 import logging
 import re
@@ -808,18 +809,23 @@ class FeishuTransport:
 
                         ctype = str(resp.headers.get("content-type") or "").split(";")[0].strip().lower()
                         has_disposition = bool(resp.headers.get("content-disposition"))
-                        buf = bytearray()
+                        # BytesIO.getvalue() hands back its buffer without the extra full-size
+                        # copy that ``bytes(bytearray)`` makes (peak ~1x instead of ~2x payload).
+                        buf = io.BytesIO()
+                        received = 0
                         async for chunk in resp.aiter_bytes():
                             if not chunk:
                                 continue
-                            buf.extend(chunk)
-                            if max_bytes > 0 and len(buf) > max_bytes:
+                            buf.write(chunk)
+                            received += len(chunk)
+                            if max_bytes > 0 and received > max_bytes:
                                 if on_size_check is not None:
-                                    on_size_check(len(buf))
+                                    on_size_check(received)
                                 raise ValueError(
-                                    f"Inbound {resource_type} exceeds {max_bytes} byte limit ({len(buf)} bytes)"
+                                    f"Inbound {resource_type} exceeds {max_bytes} byte limit ({received} bytes)"
                                 )
-                        data = bytes(buf)
+                        data = buf.getvalue()
+                        buf.close()
                         if ctype == "application/json" and not has_disposition and data.startswith(b"{"):
                             try:
                                 err_payload = json.loads(data.decode("utf-8", errors="replace"))

@@ -89,7 +89,9 @@ def _resolve_sender_label(item: Any) -> str:
 
 def _build_mention_replacements(mentions: Any) -> dict[str, str]:
     mapping: dict[str, str] = {}
-    for m in mentions or ():
+    if not isinstance(mentions, (list, tuple)):
+        return mapping
+    for m in mentions:
         key = str(_field(m, "key") or "").strip()
         if not key:
             continue
@@ -354,6 +356,11 @@ def _extract_raw_card_content(payload: dict[str, Any]) -> str:
     return result or INTERACTIVE_CARD_GENERIC_TEXT
 
 
+def _as_list(val: Any) -> list[Any]:
+    """Return ``val`` when it is a list, else ``[]`` (guards scalar/dict fields in untrusted payloads)."""
+    return val if isinstance(val, list) else []
+
+
 def _collect_card_element_lines(elem: Any, lines: list[str], depth: int = 0) -> None:
     if depth > _CARD_MAX_DEPTH:
         return
@@ -383,7 +390,7 @@ def _collect_card_element_lines(elem: Any, lines: list[str], depth: int = 0) -> 
                         lines.append(field_text)
     elif tag == "note":
         note_parts: list[str] = []
-        for sub in elem.get("elements") or ():
+        for sub in _as_list(elem.get("elements")):
             if isinstance(sub, dict):
                 sub_tag = str(sub.get("tag") or "").lower()
                 if sub_tag == "img":
@@ -407,7 +414,7 @@ def _collect_card_element_lines(elem: Any, lines: list[str], depth: int = 0) -> 
     elif tag == "action":
         labels = [
             lbl
-            for act in (elem.get("actions") or ())
+            for act in _as_list(elem.get("actions"))
             if isinstance(act, dict)
             for lbl in (_extract_text_obj(act.get("text")),)
             if lbl
@@ -449,13 +456,13 @@ def _collect_card_element_lines(elem: Any, lines: list[str], depth: int = 0) -> 
             hdr_title = _extract_text_obj(hdr.get("title"))
             if hdr_title:
                 lines.append(hdr_title)
-        for sub in elem.get("elements") or ():
+        for sub in _as_list(elem.get("elements")):
             _collect_card_element_lines(sub, lines, depth + 1)
     elif tag == "column_set":
-        for col in elem.get("columns") or ():
+        for col in _as_list(elem.get("columns")):
             _collect_card_element_lines(col, lines, depth + 1)
     elif tag in {"column", "form", "interactive_container"}:
-        for sub in elem.get("elements") or ():
+        for sub in _as_list(elem.get("elements")):
             _collect_card_element_lines(sub, lines, depth + 1)
 
 

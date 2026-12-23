@@ -540,12 +540,13 @@ class TestMediaAuditFixes(unittest.IsolatedAsyncioTestCase):
     async def test_upload_file_bytes_preserves_extension_and_sanitizes_name(self) -> None:
         captured_reqs = []
 
-        async def _fake_acreate(req):
+        def _fake_create(req):
             captured_reqs.append(req)
             return MagicMock(success=lambda: True, data=types.SimpleNamespace(file_key="fk_ok"))
 
         fake_client = MagicMock()
-        fake_client.im.v1.file.acreate = AsyncMock(side_effect=_fake_acreate)
+        # Uploads always run the sync SDK ``create`` in a worker thread (acreate blocks on token refresh).
+        fake_client.im.v1.file.create = MagicMock(side_effect=_fake_create)
         fake_tr = MagicMock()
         fake_tr.ensure_client.return_value = fake_client
 
