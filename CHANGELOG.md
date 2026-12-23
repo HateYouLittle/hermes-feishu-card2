@@ -2,6 +2,27 @@
 
 All notable changes to `feishu-card2` (`HateYouLittle/hermes-feishu-card2`) are documented in this file.
 
+## [0.2.2] - 2026-12-23
+
+### Added
+- **Per-Group @Mention Exemption (`mention_free_chat_ids`)** (#16 by @Clarence-G, docs `97d31c6`): Adds a comma-separated group `chat_id` allowlist so designated group chats can bypass `require_mention_in_group` without disabling mention gating globally.
+- **Native Stream Keep-Open Across Approval Boundaries** (#14 by @Clarence-G): Opts into keeping native CardKit streaming cards open across approval pauses so approval-resumed turns continue streaming in-place on the same card.
+
+### Fixed & Hardened
+- **Streaming Lifecycle, Session Ownership & Concurrency** (#13, #15, #17, #19, #20 by @Clarence-G; follow-ups `51d85f6`, `9be6410`): Keeps streaming cards bound to the Hermes session that opened them (including parked-slot race hardening and cold-start DM lookup), protects busy/approval-paused cards from premature pending-final closure (capped at 30m idle TTL), scopes transient CardKit transport retries strictly to idempotent `PUT`/`PATCH` writes with same-card `PATCH` rescue before static fallback, and hardens idle prune, rate-limit cooldown, and close races.
+- **Outbound Delivery & Standalone Envelope** (#18, #21 by @Clarence-G): Returns a `success=True` envelope from `standalone_send` so Hermes core recognizes landed sends, and hardens standalone/adapter outbound paths against loss, oversize payloads, duplicate retries (`req_uuid` cache eviction on success), and missing timeout type diagnostics.
+- **Inbound Media, Uploads & `merge_forward` Parsing** (#22 by @Clarence-G; follow-up `8046f47`): Hardens inbound media and `merge_forward` extraction, serializes synchronous SDK uploads, pre-checks `BytesIO` upload size limits, and hardens `_safe_filename` sanitization.
+- **Interactive Card Callbacks & Rendering** (#23 by @Clarence-G): Hardens clarify, approval, and picker callbacks, escaping, result caching, and catalog Rule 9 compliance (no private Hermes core imports).
+- **Adapter Inbound Admission, Connect Lifecycle & Config Parsing** (#24 by @Clarence-G; follow-up `9be6410`): Hardens inbound admission and authorization fallbacks, `allow_all_users` edge cases, clarify gating, connect lifecycle, and config parsing.
+
+### Verification
+- `hermes plugins validate .`: 0 errors, 0 warnings.
+- `hermes plugins doctor . --ci`: 0 warnings (`0 tool(s), 13 hook(s)`).
+- `python -m unittest discover -s tests -p "test_*.py"`: **509/509** tests passing.
+- `scripts/feishu_smoke.py --dry-run`: passing.
+
+---
+
 ## [0.2.1] - 2026-12-22
 
 ### Added
