@@ -219,6 +219,30 @@ MESSAGES: dict[str, dict[str, str]] = {
         "en": "**Description:**",
         "zh": "**说明：**",
     },
+    # Notice wordings mirror core's gateway.exec_approval.* catalog; used to recognise and lift
+    # core-authored notice lines out of ExecApprovalPrompt.text without private core imports.
+    "approval_deadline_notice": {
+        "en": "If you don't answer within {window} it will NOT run.",
+        "zh": "如果你在 {window} 内未回应，它将不会运行。",
+    },
+    "approval_smart_deny_notice": {
+        "en": "Smart DENY: owner override applies to this one operation only.",
+        "zh": "智能拒绝：所有者覆盖仅对本次操作生效。",
+    },
+    "approval_truncated_deny_only_notice": {
+        "en": (
+            "Preview shortened ({total} characters) and the full command could not be shown here, "
+            "so only Deny is offered. Review it in the CLI or Desktop app."
+        ),
+        "zh": (
+            "预览已截断（{total} 个字符），且无法在此显示完整命令，"
+            "因此只提供拒绝。请在 CLI 或桌面应用中查看。"
+        ),
+    },
+    "approval_truncated_full_above_notice": {
+        "en": "Preview shortened: the full command ({total} characters) is in the message above.",
+        "zh": "预览已截断：完整命令（{total} 个字符）在上面的消息中。",
+    },
     "approval_decision_label": {
         "en": "**Decision:**",
         "zh": "**决定：**",

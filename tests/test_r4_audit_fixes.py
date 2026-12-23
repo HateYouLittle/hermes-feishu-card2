@@ -692,7 +692,8 @@ class TestP2StandaloneStreamTransportMediaAndBuilders(unittest.IsolatedAsyncioTe
                 )
             )
             self.assertEqual(resp.toast.type, "success")
-            mock_res.assert_called_once_with("clr_map", f"{long_a}, {long_b}")
+            # Core decodes multi-select answers from a JSON array string (tools.clarify_tool._clean_answer).
+            mock_res.assert_called_once_with("clr_map", json.dumps([long_a, long_b]))
 
         # 5. build_model_picker_card does not stringify empty {} dict as "{}"
         mp = build_model_picker_card(

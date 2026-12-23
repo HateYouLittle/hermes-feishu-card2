@@ -32,6 +32,9 @@ from hermes_feishu_card2.standalone import standalone_send  # noqa: E402
 from hermes_feishu_card2.transport import FeishuApiResult  # noqa: E402
 from hermes_feishu_card2.turn_registry import dispatch_lifecycle_hook  # noqa: E402
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from _env_isolation import clear_hermes_session_env  # noqa: E402
+
 
 class MockE2ETransport:
     def __init__(self) -> None:
@@ -119,6 +122,10 @@ def _extract_element_updates(calls: list[dict], element_id: str) -> list[str]:
 
 
 class TestAdapterE2EMock(unittest.IsolatedAsyncioTestCase):
+    def setUp(self) -> None:
+        # Do not inherit the live Hermes session's HERMES_SESSION_* binding when run inside a turn.
+        clear_hermes_session_env(self)
+
     async def test_full_e2e_stream_hooks_approval_and_finalize(self) -> None:
         tr = MockE2ETransport()
         cfg = PlatformConfig(

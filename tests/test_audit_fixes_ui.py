@@ -34,6 +34,7 @@ from hermes_feishu_card2.card_budget import (  # noqa: E402
     measure_card_envelope_bytes,
 )
 from hermes_feishu_card2.card_builder import (  # noqa: E402
+    _escape_untrusted_markdown,
     build_approval_card,
     build_approval_resolved_card,
     build_choice_picker_card,
@@ -233,7 +234,8 @@ class TestP0CustomFormAuthzPickerValidationAndConcurrency(unittest.IsolatedAsync
             self.assertIsNotNone(ok_mod.card)
             card_blob = json.dumps(ok_mod.card.data, ensure_ascii=False)
             self.assertNotIn("FORGED_LABEL", card_blob)
-            self.assertIn(f"{long_slug}/m_valid", card_blob)
+            # Picker labels are escaped as untrusted markdown (``_`` -> ``\\_``) in the result card body.
+            self.assertIn(_escape_untrusted_markdown(f"{long_slug}/m_valid"), ok_mod.card.data["body"]["elements"][0]["content"])
             await asyncio.sleep(0.03)
             self.assertEqual(selected, [("oc_dm", "m_valid", long_slug)])
 
@@ -712,7 +714,9 @@ class TestCardBuilderBudgetSanitizationAndI18n(unittest.TestCase):
 
         many_tables = "\n\n".join(f"| K{i} | V{i} |\n| --- | --- |\n| a | b |" for i in range(6))
         clr_res = build_clarify_resolved_card(many_tables, many_tables, "ou_1")
-        self.assertIn("```text", clr_res["body"]["elements"][0]["content"])
+        # Clarify Q/A is untrusted text: table pipes are escaped, so no table (or table budget) can render.
+        self.assertNotIn("| --- |", clr_res["body"]["elements"][0]["content"])
+        self.assertIn("\\| --- \\|", clr_res["body"]["elements"][0]["content"])
 
     def test_p1_6_clarify_multi_select_deduplicates_option_values(self) -> None:
         prefix = "x" * 120

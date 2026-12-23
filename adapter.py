@@ -2126,6 +2126,55 @@ class FeishuCard2Adapter(BasePlatformAdapter):
             return describe_other_message(msg_type, raw_content), MessageType.TEXT, []
         return raw_content.strip(), MessageType.TEXT, []
 
+    @staticmethod
+    def _exec_approval_core_notes(prompt: Any) -> list[str]:
+        """Core notice lines carried in ``prompt.text`` (preview cut / deny-only, deadline, smart deny).
+
+        The card renders command and reason itself, so only these core-owned notices are lifted from the
+        shared prompt text, in core's order. Recognition patterns come from our own ``i18n.py`` catalog
+        (no private core imports), while returned lines are verbatim from ``prompt.text`` so core's active
+        locale and timeout wording are preserved. A line core did not emit is never invented.
+        """
+        text = str(getattr(prompt, "text", "") or "")
+        if not text:
+            return []
+
+        def _patterns(key: str) -> list[re.Pattern[str]]:
+            compiled: list[re.Pattern[str]] = []
+            for locale in ("en", "zh"):
+                parts = re.split(r"(\{[a-z_]+\})", t(key, locale))
+                body = "".join(
+                    (r"\d+" if part == "{total}" else r"[^\n]+?")
+                    if part.startswith("{") and part.endswith("}")
+                    else re.escape(part)
+                    for part in parts
+                )
+                compiled.append(re.compile(f"^{body}$"))
+            return compiled
+
+        cut_patterns = _patterns("approval_truncated_deny_only_notice") + _patterns(
+            "approval_truncated_full_above_notice"
+        )
+        deadline_patterns = _patterns("approval_deadline_notice")
+        smart_patterns = (
+            _patterns("approval_smart_deny_notice") if getattr(prompt, "smart_denied", False) else []
+        )
+
+        notes: list[str] = []
+        seen: set[str] = set()
+        for raw_line in text.splitlines():
+            line = raw_line.strip()
+            if not line or line in seen:
+                continue
+            if (
+                any(p.match(line) for p in cut_patterns)
+                or any(p.match(line) for p in deadline_patterns)
+                or (smart_patterns and any(p.match(line) for p in smart_patterns))
+            ):
+                seen.add(line)
+                notes.append(line)
+        return notes
+
     async def _send_exec_approval_prompt(self, prompt: ExecApprovalPrompt) -> SendResult:
         """Send standalone Card 2.0 execution approval prompt (never shares active CardKit stream)."""
         command = getattr(prompt, "command", "") or getattr(prompt, "text", "") or ""
@@ -2144,6 +2193,7 @@ class FeishuCard2Adapter(BasePlatformAdapter):
             session_key=session_key,
             request_id=request_id,
             actions=getattr(prompt, "actions", None),
+            notes=self._exec_approval_core_notes(prompt),
             lang=self.behavior_settings.language,
         )
         meta = dict(getattr(prompt, "metadata", None) or {})
@@ -2166,7 +2216,7 @@ class FeishuCard2Adapter(BasePlatformAdapter):
         meta = dict(metadata or {})
         if meta.get("chat_type"):
             self.remember_chat_type(chat_id, meta.get("chat_type"))
-        multi_select = bool(meta.get("multi_select"))
+        multi_select = bool(meta.get("multi_select")) or self._clarify_pending_multi_select(clarify_id)
         option_value_map: dict[str, str] = {}
         if multi_select and choices:
             _opts, option_value_map = normalize_clarify_multi_options(choices)
@@ -2189,6 +2239,16 @@ class FeishuCard2Adapter(BasePlatformAdapter):
                 option_value_map=option_value_map,
             )
         return res
+
+    @staticmethod
+    def _clarify_pending_multi_select(clarify_id: str) -> bool:
+        """Core keeps the multi-select flag on the pending clarify entry, not in send metadata."""
+        from . import card_actions as _card_actions
+
+        try:
+            return bool(getattr(_card_actions.get_pending(clarify_id), "multi_select", False))
+        except Exception:
+            return False
 
     async def retire_clarify_card(self, clarify_id: str, notice: str) -> None:
         """Patch expired/completed clarify card with a buttonless retired notice."""

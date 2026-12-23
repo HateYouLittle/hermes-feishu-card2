@@ -39,6 +39,9 @@ from hermes_feishu_card2.card_stream import (  # noqa: E402
 from hermes_feishu_card2.transport import FeishuApiResult  # noqa: E402
 from hermes_feishu_card2.turn_registry import TurnContextRegistry, dispatch_lifecycle_hook, get_turn_registry  # noqa: E402
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from _env_isolation import clear_hermes_session_env  # noqa: E402
+
 
 class FakeCardKitTransport:
     """In-memory mock transport recording every CardKit/IM API call and payload."""
@@ -535,6 +538,10 @@ class TestCardStreamEngine(unittest.IsolatedAsyncioTestCase):
 
 
 class TestTurnIsolationAndAdapterStreaming(unittest.IsolatedAsyncioTestCase):
+    def setUp(self) -> None:
+        # Do not inherit the live Hermes session's HERMES_SESSION_* binding when run inside a turn.
+        clear_hermes_session_env(self)
+
     async def test_turn_registry_ignores_other_platforms_and_cli(self) -> None:
         reg = TurnContextRegistry()
         tr = FakeCardKitTransport()

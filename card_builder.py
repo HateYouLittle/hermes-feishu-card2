@@ -358,11 +358,32 @@ def _sanitize_inline_code(value: str, *, max_len: int = 120) -> str:
 _UNTRUSTED_MD_ESCAPE_RE = re.compile(r"([\\`\[\]()*_~#|])")
 
 
-def _escape_untrusted_markdown(text: str, *, max_len: int = 300) -> str:
-    """Escape untrusted text so it cannot inject Markdown links, tags, or fences into a card."""
-    collapsed = " ".join(str(text or "").split())[:max_len]
+def _escape_untrusted_markdown(text: str, *, max_len: Optional[int] = 300, preserve_newlines: bool = False) -> str:
+    """Escape untrusted text so it cannot inject Markdown links, tags (``<at id=all>``), or fences into a card.
+
+    ``preserve_newlines`` keeps line breaks (multi-line questions/messages); ``max_len=None`` leaves
+    length control to the card byte-budget fitter.
+    """
+    raw = str(text or "")
+    if preserve_newlines:
+        collapsed = "\n".join(line.rstrip() for line in raw.replace("\r\n", "\n").replace("\r", "\n").split("\n"))
+        collapsed = collapsed.strip("\n")
+    else:
+        collapsed = " ".join(raw.split())
+    if max_len is not None:
+        collapsed = collapsed[:max_len]
     escaped = collapsed.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
     return _UNTRUSTED_MD_ESCAPE_RE.sub(r"\\\1", escaped)
+
+
+def _escape_untrusted_block(text: str) -> str:
+    """Multi-line variant of :func:`_escape_untrusted_markdown` without a length cap."""
+    return _escape_untrusted_markdown(text, max_len=None, preserve_newlines=True)
+
+
+def _escape_feishu_tags(text: str) -> str:
+    """Neutralize Feishu/HTML tags while keeping core-authored Markdown formatting intact."""
+    return str(text or "").replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
 
 
 def _close_open_fence(markdown_text: str) -> str:
@@ -554,9 +575,13 @@ def build_approval_card(
     session_key: str,
     request_id: Optional[str] = None,
     actions: Optional[list[tuple[str, str, str]]] = None,
+    notes: Optional[list[str]] = None,
     lang: Optional[str] = None,
 ) -> dict[str, Any]:
-    """Build an interactive static Card JSON 2.0 approval prompt."""
+    """Build an interactive static Card JSON 2.0 approval prompt.
+
+    ``notes`` are core-supplied notice lines (deadline, smart-deny, deny-only) appended verbatim.
+    """
     default_buttons = [
         ("once", get_approval_choice_label("once", lang), "primary"),
         ("session", get_approval_choice_label("session", lang), "default"),
@@ -578,6 +603,12 @@ def build_approval_card(
     trunc_notice = t("card_content_truncated_notice", lang)
     raw_command = command or ""
     raw_desc = str(description).replace("```", "'''").strip() if description else ""
+    # Core-authored notice lines: keep their wording, only neutralize tags (``<at>``) in case a locale carries them.
+    notes_md = "\n\n".join(
+        str(n).strip().replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+        for n in (notes or ())
+        if str(n or "").strip()
+    )
 
     def _render_approval_md(cmd_text: str, desc_text: str, *, desc_truncated: bool = False) -> str:
         cmd_block = render_command_block(
@@ -592,6 +623,8 @@ def build_approval_card(
             if desc_truncated:
                 desc_line = f"{desc_line}\n{trunc_notice}"
             lines.append(desc_line)
+        if notes_md:
+            lines.append(notes_md)
         return "\n\n".join(lines)
 
     columns: list[dict[str, Any]] = []
@@ -784,7 +817,7 @@ def build_clarify_card(
         {
             "tag": "markdown",
             "element_id": validate_element_id("clr_question"),
-            "content": prepare_card_markdown(raw_question),
+            "content": _escape_untrusted_block(raw_question) or " ",
         }
     ]
 
@@ -880,10 +913,10 @@ def build_clarify_card(
             card,
             element_idx=0,
             max_source_len=len(raw_question),
-            render_for_len=lambda n: prepare_card_markdown(
-                f"{_close_open_fence(raw_question[:n].rstrip())}\n\n{trunc_notice}"
+            render_for_len=lambda n: (
+                f"{_escape_untrusted_block(raw_question[:n])}\n\n{trunc_notice}"
                 if n < len(raw_question)
-                else raw_question
+                else _escape_untrusted_block(raw_question)
             )
             or " ",
         )
@@ -902,9 +935,11 @@ def build_clarify_resolved_card(
     raw_q = str(question or "")
     raw_a = str(answer_text or "")
 
-    def _render_clarify_resolved(q_txt: str, a_txt: str) -> str:
-        safe_q = prepare_card_markdown(q_txt, max_tables=2)
-        safe_a = prepare_card_markdown(a_txt, max_tables=2)
+    def _render_clarify_resolved(
+        q_txt: str, a_txt: str, *, q_truncated: bool = False, a_truncated: bool = False
+    ) -> str:
+        safe_q = _escape_untrusted_block(q_txt) + (f"\n{trunc_notice}" if q_truncated else "")
+        safe_a = _escape_untrusted_block(a_txt) + (f"\n{trunc_notice}" if a_truncated else "")
         return (
             f"{t('clarify_question_label', lang)} {safe_q}\n\n"
             f"{t('clarify_answer_label', lang)} {safe_a}\n"
@@ -919,8 +954,11 @@ def build_clarify_resolved_card(
         prepare_markdown=False,
     )
     if measure_card_envelope_bytes(card) > MAX_CARD_BYTES:
-        capped_q = f"{_close_open_fence(raw_q[:1500].rstrip())}\n{trunc_notice}" if len(raw_q) > 1500 else raw_q
-        card["body"]["elements"][0]["content"] = _render_clarify_resolved(capped_q, raw_a)
+        q_truncated = len(raw_q) > 1500
+        capped_q = raw_q[:1500].rstrip() if q_truncated else raw_q
+        card["body"]["elements"][0]["content"] = _render_clarify_resolved(
+            capped_q, raw_a, q_truncated=q_truncated
+        )
         if measure_card_envelope_bytes(card) > MAX_CARD_BYTES:
             _fit_markdown_element_to_budget(
                 card,
@@ -928,7 +966,9 @@ def build_clarify_resolved_card(
                 max_source_len=len(raw_a),
                 render_for_len=lambda n: _render_clarify_resolved(
                     capped_q,
-                    f"{_close_open_fence(raw_a[:n].rstrip())}\n{trunc_notice}" if n < len(raw_a) else raw_a,
+                    raw_a[:n].rstrip(),
+                    q_truncated=q_truncated,
+                    a_truncated=n < len(raw_a),
                 ),
             )
     return card
@@ -1213,8 +1253,12 @@ def build_choice_picker_card(
     clamped_page = max(0, min(int(page), total_pages - 1))
     page_items = items[clamped_page * safe_page_size : (clamped_page + 1) * safe_page_size]
 
-    def _render_cp_info(title_txt: str) -> str:
-        safe_title = prepare_card_markdown(title_txt, max_tables=2)
+    trunc_notice = t("card_content_truncated_notice", lang)
+
+    def _render_cp_info(title_txt: str, *, truncated: bool = False) -> str:
+        safe_title = _escape_untrusted_block(title_txt)
+        if truncated:
+            safe_title = f"{safe_title}\n{trunc_notice}"
         return (
             t("picker_page_info", lang, title=safe_title, page=clamped_page + 1, total_pages=total_pages)
             if total_pages > 1
@@ -1272,15 +1316,13 @@ def build_choice_picker_card(
     }
     card = sanitize_card_schema2(card)
     if measure_card_envelope_bytes(card) > MAX_CARD_BYTES:
-        trunc_notice = t("card_content_truncated_notice", lang)
         _fit_markdown_element_to_budget(
             card,
             element_idx=0,
             max_source_len=len(resolved_title),
             render_for_len=lambda n: _render_cp_info(
-                f"{_close_open_fence(resolved_title[:n].rstrip())}\n{trunc_notice}"
-                if n < len(resolved_title)
-                else resolved_title
+                resolved_title[:n].rstrip(),
+                truncated=n < len(resolved_title),
             ),
         )
     return card
@@ -1294,7 +1336,7 @@ def build_picker_resolved_card(
     lang: Optional[str] = None,
 ) -> dict[str, Any]:
     actor_display = _sanitize_inline_code(actor_id) if actor_id else t("actor_default_user", lang)
-    safe_label = prepare_card_markdown(str(chosen_label or ""), max_tables=2)
+    safe_label = _escape_untrusted_block(str(chosen_label or ""))
     return build_static_card(
         f"{t('picker_option_label', lang)} {safe_label}\n{t('actor_label', lang)} `{actor_display}`",
         title=f"✅ {(title or '').strip() or t('picker_resolved_default_title', lang)}",
@@ -1360,7 +1402,7 @@ def build_slash_confirm_card(
                 {
                     "tag": "markdown",
                     "element_id": validate_element_id("sc_body"),
-                    "content": prepare_card_markdown(raw_message),
+                    "content": _close_open_fence(_escape_feishu_tags(raw_message)) or " ",
                 },
                 {
                     "tag": "column_set",
@@ -1374,16 +1416,15 @@ def build_slash_confirm_card(
     }
     card = sanitize_card_schema2(card)
     if measure_card_envelope_bytes(card) > MAX_CARD_BYTES:
+        def _render_sc_body(n: int) -> str:
+            safe_part = _close_open_fence(_escape_feishu_tags(raw_message[:n].rstrip()))
+            return (f"{safe_part}\n\n{trunc_notice}" if n < len(raw_message) else safe_part) or " "
+
         _fit_markdown_element_to_budget(
             card,
             element_idx=0,
             max_source_len=len(raw_message),
-            render_for_len=lambda n: prepare_card_markdown(
-                f"{_close_open_fence(raw_message[:n].rstrip())}\n\n{trunc_notice}"
-                if n < len(raw_message)
-                else raw_message
-            )
-            or " ",
+            render_for_len=_render_sc_body,
         )
     return card
 

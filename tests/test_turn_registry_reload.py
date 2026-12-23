@@ -28,6 +28,9 @@ from hermes_cli.plugins_loader import _evict_modules  # noqa: E402
 from hermes_feishu_card2 import turn_registry as canonical_turn_registry  # noqa: E402
 from hermes_feishu_card2.turn_registry import TurnContextRegistry  # noqa: E402
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from _env_isolation import clear_hermes_session_env  # noqa: E402
+
 _STATES_SLOT = "_hermes_feishu_card2_turn_registry_states"
 _CONFIG_SLOT = "_hermes_feishu_card2_config_getters"
 
@@ -105,6 +108,10 @@ def _load_package(package_name: str) -> types.ModuleType:
 
 
 class TestTurnRegistryHotReload(unittest.IsolatedAsyncioTestCase):
+    def setUp(self) -> None:
+        # Do not inherit the live Hermes session's HERMES_SESSION_* binding when run inside a turn.
+        clear_hermes_session_env(self)
+
     async def test_registry_state_survives_module_eviction_and_reload(self) -> None:
         package_name = "hermes_feishu_card2"
         old_turn = importlib.import_module(f"{package_name}.turn_registry")

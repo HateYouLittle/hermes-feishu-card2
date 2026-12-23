@@ -175,7 +175,8 @@ class TestInteractiveCardsPhase3(unittest.IsolatedAsyncioTestCase):
                 form_value={"clarify_choices": ["dev", "prod"], "clarify_custom_text": "canary"},
             )
             resp = adapter._on_card_action(ev_form)
-            mock_res.assert_called_once_with("clr_1", "dev, prod, canary")
+            # Core decodes multi-select answers from a JSON array string (tools.clarify_tool._clean_answer).
+            mock_res.assert_called_once_with("clr_1", json.dumps(["dev", "prod", "canary"]))
             self.assertIsNotNone(resp.card)
 
         # Retire card patches an unanswered/timed-out clarify card

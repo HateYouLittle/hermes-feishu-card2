@@ -98,5 +98,8 @@ def interactive_setup(
         env_updates[ENV_GROUP_ALLOWED_CHATS] = group_chats
 
     save_env_values(**env_updates)
-    offer_home_channel(ENV_HOME_CHANNEL, "", t("setup_home_channel_label", lang))
+    # Only offer a concrete chat: offering "" (default Yes) would overwrite a saved home channel with blank.
+    home_candidates = [c for c in group_chats.split(",") if c.strip()] if group_chats else []
+    if len(home_candidates) == 1:
+        offer_home_channel(ENV_HOME_CHANNEL, home_candidates[0].strip(), t("setup_home_channel_label", lang))
     print_success(t("setup_complete", lang))
