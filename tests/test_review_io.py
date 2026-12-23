@@ -254,6 +254,48 @@ class TestNonListFieldsDoNotCrash(unittest.IsolatedAsyncioTestCase):
         adapter.handle_message.assert_awaited_once()
         self.assertEqual(adapter.handle_message.await_args.args[0].text, INTERACTIVE_CARD_UNAVAILABLE_TEXT)
 
+    def test_safe_filename_rechecks_dot_names_after_truncation_and_strips_surrogates(self) -> None:
+        self.assertEqual(_safe_filename("汉" * 20, "fallback.bin", max_len=2), "fallback.bin")
+        self.assertEqual(_safe_filename(".." + "汉" * 20, "fallback.bin", max_len=2), "fallback.bin")
+        self.assertEqual(_safe_filename("." + "汉" * 20, "fallback.bin", max_len=1), "fallback.bin")
+        cleaned = _safe_filename("bad\ud800name.pdf", "fallback.bin")
+        self.assertEqual(cleaned, "badname.pdf")
+        cleaned.encode("utf-8")
+
+    async def test_concurrent_sync_sdk_uploads_are_serialized_by_lock(self) -> None:
+        import time
+
+        active = 0
+        max_active = 0
+
+        def _slow_create(_req: object) -> SimpleNamespace:
+            nonlocal active, max_active
+            active += 1
+            max_active = max(max_active, active)
+            time.sleep(0.03)
+            active -= 1
+            return SimpleNamespace(
+                success=lambda: True,
+                data=SimpleNamespace(image_key="img_ok", file_key="file_ok"),
+            )
+
+        client = SimpleNamespace(
+            im=SimpleNamespace(
+                v1=SimpleNamespace(
+                    image=SimpleNamespace(create=_slow_create),
+                    file=SimpleNamespace(create=_slow_create),
+                )
+            )
+        )
+        tr = SimpleNamespace(ensure_client=lambda: client)
+        img_k, file_k = await asyncio.gather(
+            upload_image_bytes(tr, b"\x89PNG\r\n"),
+            upload_file_bytes(tr, b"hello", file_name="a.txt"),
+        )
+        self.assertEqual(img_k, "img_ok")
+        self.assertEqual(file_k, "file_ok")
+        self.assertEqual(max_active, 1)
+
 
 if __name__ == "__main__":
     unittest.main()

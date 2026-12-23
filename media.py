@@ -10,6 +10,7 @@ import mimetypes
 import re
 import shutil
 import subprocess
+import threading
 from pathlib import Path
 from typing import Any, Optional
 from urllib.parse import urlparse
@@ -36,6 +37,15 @@ except ImportError:  # pragma: no cover - older Hermes builds
     cache_video_from_bytes_async = None
 
 logger = logging.getLogger(__name__)
+
+# Serialize sync lark_oapi SDK upload calls across worker threads so lark_oapi's
+# unlocked LocalCache.get() cannot hit a KeyError race during concurrent token expiry.
+_SDK_UPLOAD_LOCK = threading.Lock()
+
+
+def _run_sdk_upload_locked(fn: Any, req: Any) -> Any:
+    with _SDK_UPLOAD_LOCK:
+        return fn(req)
 
 # Feishu OpenAPI hard outbound upload size limits
 MAX_FEISHU_IMAGE_BYTES = 10 * 1024 * 1024  # 10 MB
@@ -132,7 +142,8 @@ def _truncate_utf8(text: str, max_bytes: int) -> str:
 
 def _safe_filename(file_name: Optional[str], fallback: str, *, max_len: int = _MAX_FILENAME_BYTES) -> str:
     """Return a sanitized single-segment filename, stripping traversal/control chars and capping UTF-8 bytes."""
-    cleaned = _CONTROL_CHARS_RE.sub("", str(file_name or "")).strip()
+    raw = str(file_name or "").encode("utf-8", errors="ignore").decode("utf-8")
+    cleaned = _CONTROL_CHARS_RE.sub("", raw).strip()
     if not cleaned:
         return fallback
     cleaned = cleaned.replace("\\", "/")
@@ -147,6 +158,8 @@ def _safe_filename(file_name: Optional[str], fallback: str, *, max_len: int = _M
             name = f"{stem}{suffix}" if stem else _truncate_utf8(name, max_len)
         else:
             name = _truncate_utf8(name, max_len)
+    if name in {"", ".", ".."}:
+        return fallback
     return name
 
 
@@ -545,7 +558,7 @@ async def upload_image_bytes(transport: Any, data: bytes) -> Optional[str]:
     req = CreateImageRequest.builder().request_body(body).build()
     # Always run the sync SDK call in a worker thread: ``acreate`` still refreshes an expired tenant
     # token with blocking ``requests`` inside the coroutine, which would stall the event loop.
-    resp = await asyncio.to_thread(client.im.v1.image.create, req)
+    resp = await asyncio.to_thread(_run_sdk_upload_locked, client.im.v1.image.create, req)
     if not resp.success() or not getattr(resp, "data", None):
         logger.warning(
             "[feishu_card2] Image upload failed code=%s msg=%s",
@@ -580,7 +593,7 @@ async def upload_file_bytes(
         builder = builder.duration(int(duration_ms))
     req = CreateFileRequest.builder().request_body(builder.build()).build()
     # Worker thread for the same reason as ``upload_image_bytes`` (SDK token refresh is blocking).
-    resp = await asyncio.to_thread(client.im.v1.file.create, req)
+    resp = await asyncio.to_thread(_run_sdk_upload_locked, client.im.v1.file.create, req)
     if not resp.success() or not getattr(resp, "data", None):
         logger.warning(
             "[feishu_card2] File upload failed code=%s msg=%s",

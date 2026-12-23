@@ -811,21 +811,21 @@ class FeishuTransport:
                         has_disposition = bool(resp.headers.get("content-disposition"))
                         # BytesIO.getvalue() hands back its buffer without the extra full-size
                         # copy that ``bytes(bytearray)`` makes (peak ~1x instead of ~2x payload).
-                        buf = io.BytesIO()
-                        received = 0
-                        async for chunk in resp.aiter_bytes():
-                            if not chunk:
-                                continue
-                            buf.write(chunk)
-                            received += len(chunk)
-                            if max_bytes > 0 and received > max_bytes:
-                                if on_size_check is not None:
-                                    on_size_check(received)
-                                raise ValueError(
-                                    f"Inbound {resource_type} exceeds {max_bytes} byte limit ({received} bytes)"
-                                )
-                        data = buf.getvalue()
-                        buf.close()
+                        with io.BytesIO() as buf:
+                            received = 0
+                            async for chunk in resp.aiter_bytes():
+                                if not chunk:
+                                    continue
+                                next_size = received + len(chunk)
+                                if max_bytes > 0 and next_size > max_bytes:
+                                    if on_size_check is not None:
+                                        on_size_check(next_size)
+                                    raise ValueError(
+                                        f"Inbound {resource_type} exceeds {max_bytes} byte limit ({next_size} bytes)"
+                                    )
+                                buf.write(chunk)
+                                received = next_size
+                            data = buf.getvalue()
                         if ctype == "application/json" and not has_disposition and data.startswith(b"{"):
                             try:
                                 err_payload = json.loads(data.decode("utf-8", errors="replace"))
