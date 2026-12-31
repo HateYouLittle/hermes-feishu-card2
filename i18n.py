@@ -125,6 +125,10 @@ MESSAGES: dict[str, dict[str, str]] = {
         "en": "✅ {total} tools completed",
         "zh": "✅ 已完成 {total} 个工具调用",
     },
+    "compact_bar_tools_settled": {
+        "en": "⚪ {confirmed} confirmed, {settled} unconfirmed ({total} recorded)",
+        "zh": "⚪ {confirmed} 个已确认，{settled} 个未确认回调（共记录 {total} 条）",
+    },
     "compact_bar_tools_error_one": {
         "en": "⚠️ {done}/{total} tools (1 failed)",
         "zh": "⚠️ 工具 {done}/{total}（1 项失败）",

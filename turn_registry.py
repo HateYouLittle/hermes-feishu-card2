@@ -439,19 +439,37 @@ class TurnContextRegistry:
             tool_call_id = str(kwargs.get("tool_call_id") or "").strip()
             if self._is_duplicate_paired_tool_start(session, hook_name, tool_name, args, tool_call_id):
                 return None
-            _schedule_on_session_loop(session, session.record_tool_start(tool_name, args))
+            start_coro = (
+                session.record_tool_start(tool_name, args, tool_call_id=tool_call_id)
+                if tool_call_id and _accepts_kwarg(session.record_tool_start, "tool_call_id")
+                else session.record_tool_start(tool_name, args)
+            )
+            _schedule_on_session_loop(session, start_coro)
             return None
 
         if hook_name == "post_tool_call":
             tool_name = str(kwargs.get("tool_name") or "tool")
             result = kwargs.get("result")
+            tool_call_id = str(kwargs.get("tool_call_id") or "").strip()
             status = str(kwargs.get("status") or "").strip().lower()
+            # Explicit product-semantics mapping: blocked/timeout/cancelled/interrupted (even
+            # without an error_message) must never render ✅ done; they are normalized to error
+            # (interrupt() already marked cancelled runs as error). Note: downstream compact-bar
+            # copy says "failed" for error states — a deliberate conservative normalization rather
+            # than distinguishing cancel/block/fail per entry.
+            is_error_status = status in {
+                "error", "failed", "failure", "blocked", "timeout", "timed_out",
+                "cancelled", "canceled", "interrupted", "aborted",
+            }
             error = (
                 kwargs.get("error")
                 or kwargs.get("error_message")
-                or (status if status in {"error", "failed", "failure"} else None)
+                or (status if is_error_status else None)
             )
-            _schedule_on_session_loop(session, session.record_tool_end(tool_name, result=result, error=error))
+            end_kwargs: dict[str, Any] = {"result": result, "error": error}
+            if tool_call_id and _accepts_kwarg(session.record_tool_end, "tool_call_id"):
+                end_kwargs["tool_call_id"] = tool_call_id
+            _schedule_on_session_loop(session, session.record_tool_end(tool_name, **end_kwargs))
             return None
 
         if hook_name == "subagent_start":
@@ -520,6 +538,17 @@ class TurnContextRegistry:
         """
         sid = id(session)
         with self._lock:
+            now = time.monotonic()
+            try:
+                args_sig = repr(args)
+            except Exception:
+                args_sig = ""
+            # The args ring deduplicates ONLY ID-less cross-hook pairs (both hooks lacking
+            # tool_call_id — legacy callers). Events that DO carry an ID dedup strictly by ID:
+            # guessing pairs across asymmetric-ID or plugin-modified-args cases can silently
+            # swallow real (e.g. blocked-then-retried / parallel same-args) calls. Any extra
+            # start recorded from such an asymmetric emission is reconciled downstream
+            # (narration advance / finalize) rather than dropping a call here.
             if tool_call_id:
                 seen = self._tool_start_ids.get(sid)
                 if seen is None:
@@ -534,11 +563,6 @@ class TurnContextRegistry:
                     seen.popitem(last=False)
                 return False
 
-            now = time.monotonic()
-            try:
-                args_sig = repr(args)
-            except Exception:
-                args_sig = ""
             recent = self._recent_tool_starts.get(sid)
             if recent is None:
                 recent = deque()
@@ -589,7 +613,7 @@ def _on_scheduled_task_done(task: asyncio.Task[Any]) -> None:
     except Exception:
         return
     if exc is not None:
-        logger.debug("[feishu_card2] Lifecycle hook task failed: %s", exc)
+        _log_hook_failure("Lifecycle hook task failed", exc)
 
 
 def _on_scheduled_future_done(fut: Any) -> None:
@@ -600,7 +624,27 @@ def _on_scheduled_future_done(fut: Any) -> None:
     except Exception:
         return
     if exc is not None:
-        logger.debug("[feishu_card2] Lifecycle hook cross-thread task failed: %s", exc)
+        _log_hook_failure("Lifecycle hook cross-thread task failed", exc)
+
+
+def _accepts_kwarg(fn: Any, name: str) -> bool:
+    """True when callable ``fn`` declares keyword ``name`` (or ``**kwargs``), checked against the
+    outer call signature (``follow_wrapped=False``). Mock callables (``unittest.mock``) are
+    treated conservatively as explicit-parameter only so existing mock-based hooks keep receiving
+    positional-legacy calls."""
+    import inspect
+
+    if type(fn).__module__.startswith("unittest.mock"):
+        return False
+    try:
+        # Do NOT follow __wrapped__: we must match the actual outer call signature.
+        params = inspect.signature(fn, follow_wrapped=False).parameters.values()
+    except (TypeError, ValueError):
+        return False
+    return any(
+        (p.name == name and p.kind in (p.POSITIONAL_OR_KEYWORD, p.KEYWORD_ONLY)) or p.kind == p.VAR_KEYWORD
+        for p in params
+    )
 
 
 def _schedule_on_session_loop(session: Any, coro: Any) -> None:
@@ -622,6 +666,26 @@ def _schedule_on_session_loop(session: Any, coro: Any) -> None:
             fut.add_done_callback(_on_scheduled_future_done)
     except RuntimeError:
         coro.close()
+
+
+_HOOK_WARN_STATE: dict[str, tuple[float, int]] = {}
+_HOOK_WARN_WINDOW_S = 60.0
+
+
+def _log_hook_failure(label: str, exc: BaseException) -> None:
+    """Log hook-task failures at WARNING (truncated; never dumps tool args/results), rate-limited
+    per (label, exception type): first failure logs immediately; repeats within the window are
+    summarized in the next emitted line."""
+    key = f"{label}:{type(exc).__name__}"
+    now = time.monotonic()
+    last, suppressed = _HOOK_WARN_STATE.get(key, (0.0, 0))
+    if last and now - last < _HOOK_WARN_WINDOW_S:
+        _HOOK_WARN_STATE[key] = (last, suppressed + 1)
+        return
+    _HOOK_WARN_STATE[key] = (now, 0)
+    suffix = f" (+{suppressed} suppressed)" if suppressed else ""
+    msg = (str(exc) or "").replace("\n", " ")[:160]
+    logger.warning("[feishu_card2] %s: %s: %s%s", label, type(exc).__name__, msg, suffix)
 
 
 _GLOBAL_REGISTRY = TurnContextRegistry(_state=_get_shared_global_state())

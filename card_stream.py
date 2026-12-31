@@ -8,7 +8,7 @@ import logging
 import re
 import time
 import uuid
-from collections import OrderedDict
+from collections import OrderedDict, deque
 from enum import Enum
 from typing import Any, Awaitable, Callable, Optional
 
@@ -315,6 +315,10 @@ def _tool_status_icon(status: str) -> str:
         return "❌"
     if status == "background":
         return "🔄"
+    if status == "settled":
+        # Reconciled at a phase boundary / finalize without a confirming post_tool_call hook:
+        # neither confirmed success nor failure.
+        return "⚪"
     return "⏳"
 
 
@@ -759,8 +763,12 @@ class CardStreamSession:
         completion_notify_min_seconds: int = 0,
         mention_resolver: Optional[Callable[[str], Optional[str]]] = None,
         inline_tool_chips: bool = False,
+        tool_settle_grace_s: float = 1.0,
     ) -> None:
         self.inline_tool_chips = bool(inline_tool_chips)
+        # Grace window before reconciling pre-narration running tool entries (lets in-flight
+        # post_tool_call hooks land first). Internal tunable (not a manifest setting).
+        self.tool_settle_grace_s = max(0.0, float(tool_settle_grace_s))
         self.mention_resolver = mention_resolver
         self.transport = transport
         self.chat_id = chat_id
@@ -816,6 +824,23 @@ class CardStreamSession:
         self._archived_non_subagent_tools: int = 0
         self._archived_all_tools: int = 0
         self._active_tools: dict[str, list[int]] = {}
+        self._active_tool_ids: dict[str, list[int]] = {}
+        self._reconcile_tasks: set[asyncio.Task[Any]] = set()
+        # Identity-keyed bookkeeping (survives rollover compaction that remaps list indices).
+        self._live_entry_ids: set[int] = set()
+        # Pre-narration tool entries still awaiting reconcile (keyed by id(entry); coalesced).
+        self._reconcile_targets: dict[int, dict[str, Any]] = {}
+        # Settled-without-post entries awaiting a possible late post upgrade (bounded).
+        self._unconfirmed_by_id: OrderedDict[str, list[dict[str, Any]]] = OrderedDict()
+        self._unconfirmed_by_name: dict[str, deque[dict[str, Any]]] = {}
+        # call_ids that already received a post_tool_call -> their settled entry (idempotent replays).
+        # Known limitation: if a provider reuses the SAME call ID for repeated calls of the SAME
+        # tool, an old call's replay may still match the active ID entry (generations cannot be
+        # told apart without core-side unique IDs).
+        self._posted_ids: OrderedDict[str, Optional[dict[str, Any]]] = OrderedDict()
+        # call_ids of entries archived on earlier rollover cards (bounded): late posts for them
+        # must not append ghost chips on continuation cards.
+        self._archived_tool_ids: OrderedDict[str, None] = OrderedDict()
         self._active_subagents: dict[str, int] = {}
         self._had_background_subagent: bool = False
         self._seen_terminal_tool: bool = False
@@ -1157,6 +1182,16 @@ class CardStreamSession:
                 base = t("compact_bar_tools_error_one", self.language, done=done, total=total)
             elif errors > 1:
                 base = t("compact_bar_tools_error", self.language, done=done, total=total, errors=errors)
+            elif settled_count := sum(1 for e in self._tool_entries if e.get("status") == "settled"):
+                # Reconciled entries were NOT confirmed by post_tool_call — never claim ✅ completed.
+                confirmed = sum(1 for e in self._tool_entries if e.get("status") == "done")
+                base = t(
+                    "compact_bar_tools_settled",
+                    self.language,
+                    confirmed=confirmed,
+                    settled=settled_count,
+                    total=total,
+                )
             elif total == 1:
                 base = t("compact_bar_tools_done_one", self.language)
             else:
@@ -1583,6 +1618,15 @@ class CardStreamSession:
                 self._archived_all_tools += 1
                 if not str(entry.get("tool") or "").startswith("🤖 "):
                     self._archived_non_subagent_tools += 1
+                # Detach archived entries from unconfirmed indexes (no cross-card leftovers) and
+                # remember their IDs so a late post cannot spawn ghost chips on the new card.
+                self._untrack_unconfirmed(entry)
+                ac = str(entry.get("call_id") or "")
+                if ac:
+                    self._archived_tool_ids[ac] = None
+                    self._archived_tool_ids.move_to_end(ac)
+                    while len(self._archived_tool_ids) > 512:
+                        self._archived_tool_ids.popitem(last=False)
                 continue
             new_idx = len(kept_entries)
             kept_entries.append(entry)
@@ -1596,6 +1640,11 @@ class CardStreamSession:
         # Keep offsets aligned with entries after compaction (never drop old offsets silently).
         self._tool_offsets = kept_offsets
         self._active_tools = new_active
+        self._active_tool_ids = {}
+        for new_idx, entry in enumerate(self._tool_entries):
+            if entry.get("status") == "running" and entry.get("call_id"):
+                self._active_tool_ids.setdefault(entry["call_id"], []).append(new_idx)
+        self._live_entry_ids = {id(e) for e in self._tool_entries}
         self._active_subagents = {
             cid: old_to_new[old_idx]
             for cid, old_idx in self._active_subagents.items()
@@ -1665,6 +1714,7 @@ class CardStreamSession:
         """Update cumulative ``full_text``, handling post-rollover replacement/shorter text safely."""
         if finalize:
             # Authoritative final answer replaces any interim commentary shown during tools.
+            self._settle_running_tools_before(len(self._tool_entries))
             self._clear_interim_body()
             self._final_answer_installed = True
             self._stream_tail_text = ""
@@ -1736,6 +1786,10 @@ class CardStreamSession:
                 return False
             self._interim_body_parts.append(clean)
             self._interim_tool_marks.append(len(self._tool_entries))
+            boundary = len(self._tool_entries)
+        # Completed narration advancing past a tool batch: reconcile any pre-narration tool
+        # entry still stuck running after a short grace (no-ops for subagent entries).
+        self._schedule_tool_reconcile(boundary)
         if not self._current_raw_segment().strip():
             return True
 
@@ -1775,6 +1829,11 @@ class CardStreamSession:
         clean_text = downgrade_invalid_image_refs(
             sanitize_untrusted_prose(self._strip_control_chars(clean_text), allow_mentions=False)
         )
+        if finalize:
+            # Unified finalize boundary (covers non-empty, empty/"✅", IDLE-close and
+            # fallback-static paths alike): settle leftover running tool entries before any
+            # panel/compact rendering so closed cards never stay stuck at ⏳.
+            self._settle_all_running_tools()
 
         # Hold card creation lazily while still IDLE:
         if self.state == StreamState.IDLE:
@@ -1919,7 +1978,205 @@ class CardStreamSession:
             return
         await self._flush_body_once()
 
-    async def record_tool_start(self, tool_name: str, args: Any = None) -> None:
+    @staticmethod
+    def _is_subagent_entry(entry: dict[str, Any]) -> bool:
+        return str(entry.get("tool") or "").startswith("🤖 ")
+
+    def _untrack_tool(self, idx: int) -> None:
+        if not (0 <= idx < len(self._tool_entries)):
+            return
+        entry = self._tool_entries[idx]
+        name = entry.get("tool", "")
+        queue = self._active_tools.get(name)
+        if queue:
+            try:
+                queue.remove(idx)
+            except ValueError:
+                pass
+            # Keep the (possibly empty) list under the name key for established internal shape.
+        cid = str(entry.get("call_id") or "")
+        if cid:
+            idq = self._active_tool_ids.get(cid)
+            if idq:
+                try:
+                    idq.remove(idx)
+                except ValueError:
+                    pass
+                if not idq:
+                    self._active_tool_ids.pop(cid, None)
+
+    def _mark_settled(self, idx: int, status: str) -> None:
+        if 0 <= idx < len(self._tool_entries):
+            self._tool_entries[idx]["status"] = status
+        self._untrack_tool(idx)
+
+    def _track_unconfirmed(self, entry: dict[str, Any]) -> None:
+        """Register a settled-without-post entry so a late post upgrades it in place (bounded)."""
+        name = entry.get("tool", "")
+        dq = self._unconfirmed_by_name.setdefault(name, deque())
+        dq.append(entry)
+        while sum(len(q) for q in self._unconfirmed_by_name.values()) > 256:
+            for q in self._unconfirmed_by_name.values():
+                if q:
+                    q.popleft()
+                    break
+        cid = str(entry.get("call_id") or "")
+        if cid:
+            lst = self._unconfirmed_by_id.setdefault(cid, [])
+            lst.append(entry)
+            self._unconfirmed_by_id.move_to_end(cid)
+            while len(self._unconfirmed_by_id) > 256:
+                self._unconfirmed_by_id.popitem(last=False)
+
+    def _untrack_unconfirmed(self, entry: dict[str, Any]) -> None:
+        dq = self._unconfirmed_by_name.get(entry.get("tool", ""))
+        if dq:
+            self._unconfirmed_by_name[entry.get("tool", "")] = deque(e for e in dq if e is not entry)
+            if not self._unconfirmed_by_name[entry.get("tool", "")]:
+                self._unconfirmed_by_name.pop(entry.get("tool", ""), None)
+        cid = str(entry.get("call_id") or "")
+        if cid in self._unconfirmed_by_id:
+            remaining = [e for e in self._unconfirmed_by_id[cid] if e is not entry]
+            if remaining:
+                self._unconfirmed_by_id[cid] = remaining
+            else:
+                self._unconfirmed_by_id.pop(cid, None)
+
+    def _pop_unconfirmed_for_name(self, tool_name: str, *, idless_only: bool = False) -> Optional[dict[str, Any]]:
+        dq = self._unconfirmed_by_name.get(tool_name)
+        if not dq:
+            return None
+        kept: list[dict[str, Any]] = []
+        found: Optional[dict[str, Any]] = None
+        for entry in list(dq):
+            live = id(entry) in self._live_entry_ids and entry.get("status") == "settled"
+            if found is None and live:
+                if idless_only and entry.get("call_id"):
+                    kept.append(entry)  # never consume another call's ID-tagged slot
+                    continue
+                found = entry
+                continue
+            if not live and entry.get("status") == "settled":
+                # Archived/replaced entry: drop it without leaving stale ID-side references
+                # (clear only the ID side directly; we rebuild the name deque below in one pass).
+                cid = str(entry.get("call_id") or "")
+                if cid in self._unconfirmed_by_id:
+                    remaining = [e for e in self._unconfirmed_by_id[cid] if e is not entry]
+                    if remaining:
+                        self._unconfirmed_by_id[cid] = remaining
+                    else:
+                        self._unconfirmed_by_id.pop(cid, None)
+                continue
+            if not live:
+                continue
+            kept.append(entry)
+        if kept:
+            self._unconfirmed_by_name[tool_name] = deque(kept)
+        else:
+            self._unconfirmed_by_name.pop(tool_name, None)
+        return found
+
+    def _remember_posted(self, cid: str, entry: Optional[dict[str, Any]]) -> None:
+        if not cid:
+            return
+        self._posted_ids[cid] = entry
+        self._posted_ids.move_to_end(cid)
+        while len(self._posted_ids) > 512:
+            self._posted_ids.popitem(last=False)
+
+    def _settle_entry_unconfirmed(self, entry: dict[str, Any]) -> bool:
+        idx = self._index_of(entry)
+        if idx is None or entry.get("status") != "running" or self._is_subagent_entry(entry):
+            return False
+        self._mark_settled(idx, "settled")
+        self._track_unconfirmed(entry)
+        return True
+
+    def _index_of(self, entry: dict[str, Any]) -> Optional[int]:
+        for i, e in enumerate(self._tool_entries):
+            if e is entry:
+                return i
+        return None
+
+    def _settle_running_tools_before(self, boundary: int) -> int:
+        """Mark pre-boundary tool entries (subagents excluded) still running as ``settled``
+        (reconciled without a confirming post — neither success nor error)."""
+        changed = 0
+        for entry in list(self._tool_entries[: max(0, min(boundary, len(self._tool_entries)))]):
+            if self._settle_entry_unconfirmed(entry):
+                changed += 1
+        return changed
+
+    def _settle_all_running_tools(self) -> int:
+        return self._settle_running_tools_before(len(self._tool_entries))
+
+    def _schedule_tool_reconcile(self, boundary: int) -> None:
+        """Queue pre-boundary running tool entries (by entry reference, so rollover/compaction
+        index remaps cannot retarget new tools) under a single coalesced reconcile task."""
+        if self.state in {StreamState.CLOSED, StreamState.FALLBACK_STATIC} or getattr(self, "_interrupted", False):
+            return
+        added = False
+        for entry in self._tool_entries[: max(0, min(boundary, len(self._tool_entries)))]:
+            if entry.get("status") == "running" and not self._is_subagent_entry(entry):
+                if id(entry) not in self._reconcile_targets and len(self._reconcile_targets) < 256:
+                    self._reconcile_targets[id(entry)] = entry
+                    added = True
+        if not self._reconcile_targets:
+            return
+        if any(not t.done() for t in self._reconcile_tasks):
+            return  # coalesce into the pending task
+        if not added:
+            return
+        self._spawn_reconcile_task()
+
+    def _spawn_reconcile_task(self) -> None:
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+
+        async def _reconcile() -> None:
+            try:
+                for _round in range(4):
+                    await asyncio.sleep(self.tool_settle_grace_s)
+                    if (
+                        self.state in {StreamState.CLOSED, StreamState.FALLBACK_STATIC}
+                        or getattr(self, "_interrupted", False)
+                        or getattr(self, "_final_answer_installed", False)
+                    ):
+                        return
+                    targets = list(self._reconcile_targets.values())
+                    self._reconcile_targets.clear()
+                    changed = any([self._settle_entry_unconfirmed(e) for e in targets]) if targets else False
+                    if changed:
+                        self._maybe_schedule_chips_flush()
+                        await self._maybe_flush_panel()
+                    if not self._reconcile_targets:
+                        return
+                # Loop budget reached with previously queued targets still pending (sustained
+                # narration): continue draining ONLY those queued refs in a fresh task (never
+                # re-scanning the timeline, which could sweep up newer tools).
+                if self._reconcile_targets:
+                    self._reconcile_tasks.discard(asyncio.current_task())  # type: ignore[arg-type]
+                    self._spawn_reconcile_task()
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.warning(
+                    "[feishu_card2] tool reconcile failed: %s: %.200s", type(exc).__name__, str(exc)
+                )
+
+        task = loop.create_task(_reconcile())
+        self._reconcile_tasks.add(task)
+        task.add_done_callback(self._reconcile_tasks.discard)
+
+    async def record_tool_start(
+        self,
+        tool_name: str,
+        args: Any = None,
+        *,
+        tool_call_id: str = "",
+    ) -> None:
         if self.state in {StreamState.CLOSED, StreamState.FALLBACK_STATIC}:
             return
         # Terminal-session tracking drives overlay stripping even when tool recording is off.
@@ -1935,7 +2192,13 @@ class CardStreamSession:
             max_params=self.tool_preview_max_params,
         )
         idx = len(self._tool_entries)
-        self._tool_entries.append({"tool": tool_name, "preview": preview, "status": "running"})
+        cid = (tool_call_id or "").strip()
+        entry: dict[str, Any] = {"tool": tool_name, "preview": preview, "status": "running"}
+        if cid:
+            entry["call_id"] = cid
+            self._active_tool_ids.setdefault(cid, []).append(idx)
+        self._tool_entries.append(entry)
+        self._live_entry_ids.add(id(entry))
         self._tool_offsets.append(len(self.full_text))
         # Register before awaiting card creation so a fast tool_end during the network round-trip
         # closes this entry instead of appending a duplicate and stranding it in "running".
@@ -1944,19 +2207,106 @@ class CardStreamSession:
         self._maybe_schedule_chips_flush()
         await self._maybe_flush_panel()
 
-    async def record_tool_end(self, tool_name: str, *, result: Any = None, error: Any = None) -> None:
+    async def record_tool_end(
+        self,
+        tool_name: str,
+        *,
+        result: Any = None,
+        error: Any = None,
+        tool_call_id: str = "",
+    ) -> None:
         if not self._should_record_tools() or self.state in {StreamState.CLOSED, StreamState.FALLBACK_STATIC}:
             return
         self._touch_activity()
         self._clear_approval_notice_if_active()
         new_status = "error" if error else "done"
-        queue = self._active_tools.get(tool_name)
-        if queue:
-            idx = queue.pop(0)
-            if 0 <= idx < len(self._tool_entries):
-                self._tool_entries[idx]["status"] = new_status
-        else:
-            self._tool_entries.append({"tool": tool_name, "preview": "", "status": new_status})
+        cid = (tool_call_id or "").strip()
+        resolved = False
+        first_entry: Optional[dict[str, Any]] = None
+        if cid:
+            # ID match filtered by tool name: constant/reused call IDs (some providers) must never
+            # settle a *different* tool that happens to share the ID.
+            idq = self._active_tool_ids.get(cid) or []
+            matched = [
+                i for i in list(idq)
+                if 0 <= i < len(self._tool_entries) and self._tool_entries[i].get("tool") == tool_name
+            ]
+            if matched:
+                for idx in matched:
+                    first_entry = first_entry or self._tool_entries[idx]
+                    self._mark_settled(idx, new_status)
+                self._untrack_unconfirmed(first_entry) if first_entry else None
+                self._remember_posted(cid, first_entry)
+                resolved = True
+            else:
+                # Late post for a previously reconciled (settled-without-post) entry: upgrade in place.
+                cand = [
+                    e for e in (self._unconfirmed_by_id.get(cid) or ())
+                    if e.get("tool") == tool_name and e.get("status") == "settled" and id(e) in self._live_entry_ids
+                ]
+                if cand:
+                    for e in cand:
+                        self._untrack_unconfirmed(e)
+                        e["status"] = new_status
+                    self._remember_posted(cid, cand[0])
+                    resolved = True
+                elif cid in self._posted_ids:
+                    # Idempotent replay of an already-posted ID (or provider resend): never
+                    # append another chip or disturb sibling calls.
+                    prev = self._posted_ids.get(cid)
+                    if prev and prev.get("tool") == tool_name and id(prev) in self._live_entry_ids:
+                        if new_status == "error" and prev.get("status") != "error":
+                            prev["status"] = "error"
+                    self._remember_posted(cid, prev if prev else None)
+                    resolved = True
+        if not resolved and cid and cid in self._archived_tool_ids:
+            # Entry already archived on an earlier rollover card (checked BEFORE FIFO/unconfirmed
+            # upgrades so a late archived-ID post cannot mislabel a running ID-less sibling):
+            # record the post idempotently instead of appending an empty-preview ghost chip.
+            self._remember_posted(cid, None)
+            resolved = True
+        if not resolved and not cid:
+            # ID-less posts cannot be disambiguated across batches (FIFO assumption): upgrade the
+            # oldest reconciled-unconfirmed entry for this tool before touching running siblings.
+            # Limitation: if an older call's post was truly lost, a newer ID-less call's post may
+            # upgrade the older entry (explicitly documented; never invents data or inflates rows).
+            upgraded = self._pop_unconfirmed_for_name(tool_name)
+            if upgraded is not None:
+                self._untrack_unconfirmed(upgraded)
+                upgraded["status"] = new_status
+                resolved = True
+        if not resolved:
+            queue = self._active_tools.get(tool_name)
+            # Never steal a FIFO slot from a call that carries its own ID when an *unknown* ID
+            # is reported (prevents mis-settling a sibling in concurrent batches).
+            can_fifo = bool(queue) and not (
+                cid and any(self._tool_entries[i].get("call_id") for i in queue if 0 <= i < len(self._tool_entries))
+            )
+            if can_fifo:
+                idx = queue[0]
+                entry = self._tool_entries[idx]
+                self._mark_settled(idx, new_status)
+                self._untrack_unconfirmed(entry)
+                if cid:
+                    self._remember_posted(cid, entry)
+                resolved = True
+        if not resolved and cid:
+            # Cross-ID fallback is restricted to ID-LESS unconfirmed entries: an unknown-ID post
+            # must never consume a different call's ID-tagged slot (which would later block that
+            # call's own late post from upgrading in place).
+            upgraded = self._pop_unconfirmed_for_name(tool_name, idless_only=True)
+            if upgraded is not None:
+                self._untrack_unconfirmed(upgraded)
+                upgraded["status"] = new_status
+                self._remember_posted(cid, upgraded)
+                resolved = True
+        if not resolved:
+            entry: dict[str, Any] = {"tool": tool_name, "preview": "", "status": new_status}
+            if cid:
+                entry["call_id"] = cid
+                self._remember_posted(cid, entry)
+            self._tool_entries.append(entry)
+            self._live_entry_ids.add(id(entry))
             self._tool_offsets.append(len(self.full_text))
             await self._maybe_open_for_tools()
         self._maybe_schedule_chips_flush()
@@ -3769,6 +4119,11 @@ class CardStreamSession:
     def _cancel_timers(self) -> None:
         self._cancel_body_timer()
         self._cancel_panel_timer()
+        self._reconcile_targets.clear()
+        for task in list(self._reconcile_tasks):
+            if not task.done():
+                task.cancel()
+        self._reconcile_tasks.clear()
 
 
 class CardStreamManager:
