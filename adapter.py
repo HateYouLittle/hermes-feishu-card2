@@ -494,6 +494,33 @@ def _is_busy_ack_notice(content: str) -> bool:
     return False
 
 
+_BUSY_ACK_MAX_FOLD_CHARS = 600
+
+
+def _busy_ack_notice_text(content: str) -> Optional[str]:
+    """Return normalized busy-ack text to fold into the active card, or ``None``.
+
+    Accepts single-line gateway busy-ack replies (existing grammar) and the one-time
+    ``ack\\n\\n💡 First-time tip — ...`` onboarding suffix: EXACTLY one trailing block starting
+    with ``"💡 "`` on a single line (CRLF normalized first). Any other trailing block, extra
+    tip blocks, multi-line tips or ``"💡x"`` without a space are rejected (fail-safe: sent
+    normally, never silently swallowed). Callers must exclude model interim commentary
+    (``_interim_send``), which can coincidentally begin with ``⏳ Compressing context``.
+    """
+    stripped = (content or "").replace("\r\n", "\n").strip()
+    if not stripped or len(stripped) > _BUSY_ACK_MAX_FOLD_CHARS:
+        return None
+    if _is_busy_ack_notice(stripped):
+        return stripped
+    blocks = [b.strip() for b in stripped.split("\n\n") if b.strip()]
+    if len(blocks) != 2 or not _is_busy_ack_notice(blocks[0]):
+        return None
+    tip = blocks[1]
+    if tip.startswith("💡 ") and "\n" not in tip:
+        return f"{blocks[0]}\n\n{tip}"
+    return None
+
+
 # Hermes runtime footer line grammar (``format_runtime_footer``): segments joined by
 # ``" · "`` on a single line. Used only for the *unflagged* footer capture heuristic —
 # pre-flag Hermes cores (<= v1.0.6) send the footer as a plain trailing message.
@@ -1512,17 +1539,18 @@ class FeishuCard2Adapter(BasePlatformAdapter):
             )
             if virtual_id:
                 return SendResult(success=True, message_id=virtual_id)
+        folded_ack = None if meta.get("_interim_send") else _busy_ack_notice_text(content or "")
         if (
             not isinstance(explicit_card, str)
             and not meta.get("title")
             and not meta.get("template")
             and not meta.get("notify")
             and not footer
-            and _is_busy_ack_notice(content or "")
+            and folded_ack is not None
         ):
-            virtual_id = await self._stream_manager.update_status_notice(
+            virtual_id = await self._stream_manager.fold_busy_ack_notice(
                 chat_id,
-                (content or "").strip(),
+                folded_ack,
                 thread_id=thread_id,
             )
             if virtual_id:

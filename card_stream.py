@@ -1167,6 +1167,10 @@ class CardStreamSession:
         self._seen_terminal_tool: bool = False
         self._final_answer_installed: bool = False
         self._status_notice: str = ""
+        # Gateway busy-ack folded into the grey footer slot when panels are hidden (transient;
+        # cleared on finalize/cleanup before final stats write).
+        self._hidden_panel_notice: str = ""
+        self._hidden_panel_footer_used: bool = False
         # Completed unstreamed assistant commentary (core `_interim_send` prose) is buffered
         # here in order and composed ahead of the live native-stream tail on every non-final
         # `md_body` write; `finalize=True` clears it and installs the authoritative answer.
@@ -1176,6 +1180,10 @@ class CardStreamSession:
         self._tool_offsets: list[int] = []
         self._stream_tail_text: str = ""
         self._footer_note: str = ""
+        # Whether the grey footer element currently EXISTS on the active card (independent of
+        # content: a blank overwrite after a failed DELETE leaves the element present but empty,
+        # so subsequent writes must PATCH instead of POSTing a duplicate element_id).
+        self._footer_element_present: bool = False
         # Footer stats (grey one-line turn summary, HFC/HLS style): computed at finalize
         # from the session's own clock and tool timeline; ``_gateway_footer`` holds the
         # Hermes runtime footer line whenever one is routed into the slot.
@@ -1686,6 +1694,127 @@ class CardStreamSession:
             async with self._card_lock:
                 await self._flush_panel_locked()
 
+    async def fold_busy_ack_notice(self, text: str) -> bool:
+        """Fold a Gateway busy-ack into this card instead of emitting a standalone message.
+
+        Panel-visible sessions keep the existing panel status notice. Hidden-panel (both
+        thinking/timeline off, or ``panels_position="off"``) sessions fold the notice into the
+        transient grey footer slot (opening the card from IDLE if needed); returns False (caller
+        sends normally) only when no card can be obtained/updated.
+        """
+        normalized = (text or "").strip()
+        if not normalized:
+            return False
+        if self.state in {StreamState.CLOSED, StreamState.FALLBACK_STATIC} or getattr(self, "_interrupted", False):
+            return False
+        if self.can_accept_status_notice():
+            return await self.set_status_notice(normalized)
+        self._touch_activity()
+        async with self._card_lock:
+            if self.state in {StreamState.CLOSED, StreamState.FALLBACK_STATIC} or getattr(self, "_interrupted", False):
+                return False
+            if not self.card_id:
+                if self.state != StreamState.IDLE:
+                    return False
+                if not await self._create_initial_card():
+                    # Match _maybe_open_for_tools(): never wedge the session in CREATING
+                    # (interrupted/closed sessions keep their state).
+                    if not getattr(self, "_interrupted", False) and self.state == StreamState.CREATING:
+                        self.state = StreamState.IDLE
+                    return False
+                if getattr(self, "_interrupted", False):
+                    # interrupt() landed mid-create (card already sent; interrupt() closes it once
+                    # we release the lock). Never write a transient grey ack onto it.
+                    return False
+            prev = self._hidden_panel_notice
+            opened_here = prev == "" and not self._hidden_panel_footer_used and not self.full_text.strip()
+            self._hidden_panel_notice = normalized
+            # Mark attempted fold before writing (kept even on failure: CardKit failure may be partial).
+            self._hidden_panel_footer_used = True
+            ok = await self._write_footer_note_locked()
+            if not ok:
+                self._hidden_panel_notice = prev
+                if opened_here:
+                    # Card may have been opened just to carry this ack while caller falls back
+                    # to a real message (nothing is lost); surface for observability.
+                    logger.warning(
+                        "[feishu_card2] footer fold write failed on newly opened card=%s; "
+                        "caller falls back to standalone message",
+                        self.card_id,
+                    )
+            return ok
+
+    async def _clear_hidden_panel_notice_locked(self) -> bool:
+        """Explicit virtual-id cleanup for a hidden-panel fold: drop the transient ack and
+        refresh (or delete) the grey element. Returns True only when confirmed cleaned.
+
+        ``_hidden_panel_footer_used`` is cleared only once cleanup is confirmed: if both DELETE
+        and the blank overwrite fail, keeping it True lets a later finalize / interrupt /
+        rollover (even with ``footer_stats=False``) or a repeated virtual-id delete retry,
+        instead of leaving a stale busy-ack on a settled card.
+        """
+        had = bool(self._hidden_panel_notice) or self._hidden_panel_footer_used
+        if not had:
+            return False
+        self._hidden_panel_notice = ""
+        if self._combined_footer_note():
+            cleaned = await self._write_footer_note_locked()
+        else:
+            cleaned = await self._clear_grey_footer_locked()
+        if cleaned:
+            self._hidden_panel_footer_used = False
+        return cleaned
+
+    async def _clear_grey_footer_locked(self) -> bool:
+        """Delete the grey footer element; if DELETE fails, overwrite once to blank grey content
+        (WARNING-logged) so no stale busy-ack stays visible. Returns True when confirmed cleared."""
+        if not self.card_id:
+            return False
+        if not self._footer_note:
+            return True
+        deleted = await self._delete_element_safe(EL_FOOTER_NOTE)
+        if deleted:
+            self._footer_note = ""
+            self._footer_element_present = False
+            return True
+        logger.warning(
+            "[feishu_card2] CardKit footer_note delete failed card=%s; attempting blank overwrite",
+            self.card_id,
+        )
+        res = await self._patch_element_safe(EL_FOOTER_NOTE, {"content": " "})
+        if getattr(res, "ok", False):
+            # Element is still present on the card (blank); keep presence True so later writes PATCH.
+            self._footer_note = ""
+            return True
+        logger.warning(
+            "[feishu_card2] CardKit footer_note blank overwrite failed card=%s code=%s msg=%s",
+            self.card_id, getattr(res, "code", None), getattr(res, "msg", ""),
+        )
+        return False
+
+    async def _clear_hidden_notice_and_finalize_footer_locked(self, *, compute_stats: bool) -> None:
+        """Drop the transient hidden-panel busy-ack and leave only the final footer (if any).
+        Deletes (or blanks) the grey element when nothing else remains so no stale ack lingers;
+        cleanup failures are WARNING-logged without blocking finalization."""
+        used = self._hidden_panel_footer_used
+        self._hidden_panel_notice = ""
+        self._hidden_panel_footer_used = False
+        if not (compute_stats or used):
+            return
+        try:
+            if compute_stats:
+                self._stats_elapsed, self._stats_tools = self._format_footer_stats()
+            if self._combined_footer_note():
+                if not await self._write_footer_note_locked():
+                    logger.warning(
+                        "[feishu_card2] CardKit footer_note final write failed card=%s",
+                        self.card_id,
+                    )
+            elif self._footer_note:
+                await self._clear_grey_footer_locked()
+        except Exception as exc:  # noqa: BLE001 - footer cleanup must never break finalization
+            logger.warning("[feishu_card2] footer finalize cleanup failed (card=%s): %s", self.card_id, exc)
+
     def _count_footer_tools(self) -> int:
         """Count distinct tool invocations across rollovers without double-counting ``delegate_task`` + ``🤖 role``."""
         non_subagent = self._archived_non_subagent_tools + sum(
@@ -1724,6 +1853,12 @@ class CardStreamSession:
         if badge:
             parts.append(badge)
         merged = " · ".join(part for part in parts if part)
+        hidden = (self._hidden_panel_notice or "").strip()
+        if hidden:
+            # Multi-paragraph fold (busy-ack + optional 💡 tip): render on its own line(s) below
+            # the stats line (still inside the grey wrapper).
+            notice_blocks = [" ".join(b.split()) for b in hidden.split("\n\n") if b.strip()]
+            merged = "\n\n".join(([merged] if merged else []) + notice_blocks)
         # Footer is wrapped in <font color='grey'>…</font>; untrusted gateway/model text must
         # never close that tag or inject mentions/pills.
         return prepare_card_markdown(merged, max_tables=0, allow_mentions=False, escape_tags=True)
@@ -1780,7 +1915,7 @@ class CardStreamSession:
             return True
         safe_combined = re.sub(r"<(?=\d)", "≤", combined)
         content = f"<font color='grey'>{safe_combined}</font>"
-        if self._footer_note:
+        if self._footer_element_present:
             res = await self._patch_element_safe(EL_FOOTER_NOTE, {"content": content})
         else:
             res = await self._post_elements_safe(
@@ -1801,6 +1936,7 @@ class CardStreamSession:
             )
             return False
         self._footer_note = combined
+        self._footer_element_present = True
         return True
 
     async def set_footer_note(self, text: str) -> bool:
@@ -2854,6 +2990,8 @@ class CardStreamSession:
                 await self._finalize_panel_after_close_locked()
             except Exception as exc:
                 logger.warning("[feishu_card2] CardKit interrupt panel finalize failed: %s", exc)
+            # Review MUST-1: clean the transient hidden-panel busy-ack from the CARD (not just memory).
+            await self._clear_hidden_notice_and_finalize_footer_locked(compute_stats=False)
             self.state = StreamState.CLOSED
             self._cancel_timers()
 
@@ -2875,6 +3013,7 @@ class CardStreamSession:
         self._panel_inserted = False
         self._stop_bar_present = False
         self._footer_note = ""
+        self._footer_element_present = False
         self._last_sent_body = ""
         self._last_committed_raw_len = 0
         self._last_put_failed_code = None
@@ -3256,6 +3395,9 @@ class CardStreamSession:
         tool_snap = len(self._tool_entries)
         if self._panel_inserted or had_status or self._has_live_panel_activity():
             await self._finalize_panel_after_close_locked()
+        # Review S1: drop transient hidden-panel busy-ack from the closed card (part 1) BEFORE
+        # archiving/resetting footer state, so it neither lingers there nor migrates to part 2+.
+        await self._clear_hidden_notice_and_finalize_footer_locked(compute_stats=False)
         self._archive_panel_content_for_rollover(
             thinking_prefix_len=thinking_snap,
             tool_prefix_len=tool_snap,
@@ -3329,6 +3471,7 @@ class CardStreamSession:
             await self._remove_stop_bar_locked()
             if self._panel_inserted or had_status or not self._status_deleted:
                 await self._finalize_panel_after_close_locked()
+            await self._clear_hidden_notice_and_finalize_footer_locked(compute_stats=False)
         except Exception as exc:
             logger.warning(
                 "[feishu_card2] CardKit fallback cleanup failed for card=%s: %s",
@@ -3372,16 +3515,7 @@ class CardStreamSession:
             await self._patch_settings_safe(streaming_mode=False, summary=summary)
             await self._remove_stop_bar_locked()
             await self._finalize_panel_after_close_locked()
-            if self.footer_stats:
-                try:
-                    self._stats_elapsed, self._stats_tools = self._format_footer_stats()
-                    await self._write_footer_note_locked()
-                except Exception as exc:  # noqa: BLE001 - footer stats must never break the stream
-                    logger.debug(
-                        "[feishu_card2] footer stats attach skipped (card=%s): %s",
-                        self.card_id,
-                        exc,
-                    )
+            await self._clear_hidden_notice_and_finalize_footer_locked(compute_stats=self.footer_stats)
             self.state = StreamState.CLOSED
             self._cancel_timers()
             self._schedule_completion_notify()
@@ -5268,6 +5402,24 @@ class CardStreamManager:
             return f"{VIRTUAL_STATUS_MSG_PREFIX}{session.chat_id}|{session.thread_id or ''}"
         return None
 
+    async def fold_busy_ack_notice(
+        self,
+        chat_id: str,
+        text: str,
+        *,
+        thread_id: Optional[str] = None,
+    ) -> Optional[str]:
+        """Fold a busy-ack into the active card (panel notice when visible, grey slot when hidden)."""
+        # State-only predicate: _find_active_session defaults to the panel-visible gate, which
+        # would filter out hidden-panel sessions before folding could run (live leak root).
+        session = self._find_active_session(chat_id, thread_id, predicate=_is_active_state_session)
+        if session is None:
+            return None
+        self._touch_registry_session(session)
+        if await session.fold_busy_ack_notice(text):
+            return f"{VIRTUAL_STATUS_MSG_PREFIX}{session.chat_id}|{session.thread_id or ''}"
+        return None
+
     async def set_footer_note(self, chat_id: str, text: str, *, thread_id: str | None = None) -> bool:
         """Attach the Hermes runtime footer to the active or just-finalized stream card's ``footer_note`` slot."""
         session = self._find_active_session(chat_id, thread_id)
@@ -5314,9 +5466,26 @@ class CardStreamManager:
             return False
         body = virtual_id[len(VIRTUAL_STATUS_MSG_PREFIX) :]
         chat_id, _, thread_id = body.partition("|")
-        session = self._sessions.get((chat_id, thread_id))
         if _current_session_key():
-            session = self._session_for_virtual_id(virtual_id)
-        if session is not None:
+            session = self._find_active_session(
+                chat_id, thread_id or None, predicate=_is_active_state_session
+            )
+        else:
+            # Same canonical key shape as _key (thread_id None -> "").
+            session = self._sessions.get(self._key(chat_id, thread_id or None))
+        if session is None:
+            # Idempotent handled no-op (upstream contract); when a caller context is bound we never
+            # fall back to another user's card on the route.
+            return True
+        had_panel = bool(getattr(session, "_status_notice", ""))
+        had_hidden = bool(getattr(session, "_hidden_panel_notice", "")) or bool(
+            getattr(session, "_hidden_panel_footer_used", False)
+        )
+        if had_panel:
             await session.clear_status_notice()
+        if had_hidden:
+            async with session._card_lock:
+                cleaned_hidden = await session._clear_hidden_panel_notice_locked()
+            # Honest for hidden folds (Review S5): True only when card cleanup is confirmed.
+            return cleaned_hidden
         return True
