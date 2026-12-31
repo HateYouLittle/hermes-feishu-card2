@@ -2,6 +2,25 @@
 
 All notable changes to `feishu-card2` (`HateYouLittle/hermes-feishu-card2`) are documented in this file.
 
+## [0.2.4] - 2026-12-31
+
+### Added
+- **Inline tool chips & eager card creation on first tool event** (#29 by @Clarence-G): Opt-in `inline_tool_chips` renders compact Card 2.0 `<text_tag>` tool status pills inline between interim narration blocks (`⚡` orange while running, `⚙️` neutral once settled, consecutive same-tool grouping `xN`, trailing `+N` overflow cap) and opens the streaming card immediately on the first tool call when panels are hidden or chips are enabled.
+- **Panel visibility/width & card width controls** (#28 by @Clarence-G): `panels_position` now supports `"off"` to hide the thinking/tool collapsible panel entirely while decoupling tool recording, footer stats, and progress-overlay stripping from panel visibility; adds `panel_width` (`"full"` | `"auto"`) and `card_width_mode` (`"fill"` | `"default"` | `"compact"`).
+- **Native zero-callback multi-select clarify checkers** (#32 by @Clarence-G): Replaces `multi_select_static` dropdowns with native Card 2.0 `checker` rows inside the top-level `form` (zero per-click callbacks, form-authoritative `multi_submit` verified against live Feishu client `action.form_value` booleans, shared option normalization/dedup preserving dict labels and true truncation totals, while remaining backward-compatible with legacy `multi_form` cards).
+- **Low-privilege cached group sender display-name resolution** (#31 by @Clarence-G): Resolves human display names for shared-session `[sender]` labels via optional `im:chat.members:read` (`GET /open-apis/im/v1/chats/:chat_id/members`) strictly after mention-gating and `_is_inbound_fetch_authorized` (never DMs, never calls `contact:*`, single-flight coalescing, bounded 2048-entry LRU + per-chat membership sets + per-chat cooldown backoff, fail-open `unknown:<id>` fallback).
+- **Chat-scoped trusted in-card `@Name` mentions** (#33 by @Clarence-G): Wires the bounded chat-scoped `mention_snapshot(chat_id=...)` resolver (1s throttled pure-memory lookup, disabled for DMs and unknown chats) into streaming prose rendering so model-authored `@Name` references render as real Feishu `<at id=ou_...></at>` mentions while skipping code blocks/spans, links, and emails, keeping untrusted `<at>`/`@all` neutralization intact, and cleaning card summaries before clipping.
+
+### Fixed & Hardened
+- **Tool state settlement by `tool_call_id`, neutral `settled` reconciliation & late-post upgrade** (#34 by @Clarence-G): Pairs tool start/end by `(tool_call_id, tool_name)` with idempotent replay handling, introduces neutral `settled` (`⚪` / neutral compact bar copy) after a 1.0s grace window on narration advance and at finalize boundaries (excluding background subagents), upgrades reconciled entries in place when late `post_tool_call` hooks arrive (blocking archived-ID ghost chips across rollovers), maps `blocked`/`timeout`/`cancelled`/`interrupted` statuses to `error`, and upgrades lifecycle hook failure logging to truncated, rate-limited `WARNING`.
+- **Choice picker Markdown rendering & single-line sanitized headers** (#30 by @Clarence-G): Keeps core-authored Markdown rendered in non-model choice pickers and resolved cards while keeping `model` pickers fully escaped, introduces parity-safe bracket escaping and `allow_mentions=False` inside code spans, closes open code fences per field, and extracts a clean single-line `plain_text` header without leaking multiline syntax.
+
+### Verification
+- `hermes plugins validate .`: 0 errors, 0 warnings.
+- `hermes plugins doctor . --ci`: 0 warnings (`0 tool(s), 13 hook(s)`).
+- `python -m unittest discover -s tests -p "test_*.py"`: **722/722** tests passing.
+- `scripts/feishu_smoke.py --dry-run`: passing.
+
 ## [0.2.3] - 2026-12-31
 
 ### Added
