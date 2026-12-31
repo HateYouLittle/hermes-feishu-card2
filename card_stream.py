@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import bisect
 import json
 import logging
 import re
@@ -679,6 +680,209 @@ def _make_throttled_mention_resolver(
     return _lookup
 
 
+_ZH_STRONG_END = "。！？…"
+_ZH_WEAK_END = "；："
+_ASCII_SENT_END = ".!?;:"
+_ASCII_STRONG_END = ".!?"
+# Only asymmetric closers (safe to swallow after a terminator). Symmetric/opener-capable
+# characters ('*', '"', '`') must NOT be swallowed: they may open emphasis/quotes in the next clause.
+_SENT_CLOSERS = "”’）)]」』》"
+_ABBREV_WORDS = frozenset({
+    "dr", "mr", "mrs", "ms", "prof", "st", "sr", "jr", "vs", "etc", "no", "fig", "approx", "inc", "ltd",
+})
+_DOTTED_CHAIN_RE = re.compile(r"(?:[A-Za-z]\.){2,}$")
+_TRAILING_TOKEN_RE = re.compile(r"([A-Za-z0-9.]+\.)$")
+_STRONG_RUN_CHARS = _ZH_STRONG_END + _ASCII_STRONG_END
+
+
+def _is_ascii_cont(ch: str) -> bool:
+    # Restrict "continuation after ASCII terminator" to ASCII alnum/symbol chars only: a CJK char
+    # right after an English period (e.g. 'OK.然后…') ends the sentence, unlike 'v1.' + '2'.
+    return ("a" <= ch <= "z") or ("A" <= ch <= "Z") or ("0" <= ch <= "9") or ch in "._-:/"
+
+
+def _is_abbreviation_at(prefix: str, dot_index: int) -> bool:
+    """True when the ASCII '.' at ``prefix[dot_index]`` closes an abbreviation or dotted initial
+    chain (``U.S.``, ``e.g.``, ``i.e.``, ``Dr.``) rather than a sentence."""
+    m = _TRAILING_TOKEN_RE.search(prefix[max(0, dot_index - 24) : dot_index + 1])
+    if not m:
+        return False
+    tok = m.group(1)
+    if _DOTTED_CHAIN_RE.search(tok):
+        return True
+    return tok[:-1].lower() in _ABBREV_WORDS
+
+
+def _ends_with_sentence_end(head: str, next_char: str = "") -> bool:
+    """True when ``head`` (rstripped) ends at a sentence boundary (allowing trailing closers).
+
+    ``next_char`` guards ASCII terminators: ``v1.`` followed immediately by ``2`` (version / word
+    continuation) is NOT a boundary; abbreviations (``e.g.``) are not boundaries either.
+    """
+    def _strip_tail_closers(s: str) -> str:
+        s = s.rstrip()
+        while s and s[-1] in _SENT_CLOSERS:
+            s = s[:-1]
+        return s
+
+    t = _strip_tail_closers(head)
+    if not t:
+        return False
+    if t[-1] in _ZH_WEAK_END:
+        return True
+    if t[-1] in _ASCII_SENT_END:
+        if t[-1] == "." and _is_abbreviation_at(t, len(t) - 1):
+            return False
+        return not (next_char and _is_ascii_cont(next_char))
+    if t[-1] in _ZH_STRONG_END:
+        # CJK strong enders (incl. repeated runs like '！！' / '……') close the sentence here;
+        # ASCII .!? tails were already handled by the _ASCII_SENT_END branch above.
+        return True
+    return False
+
+
+class _LineSnapIndex:
+    """Per-line precomputed scan data for :func:`_snap_mid_sentence` (built lazily, once per line).
+
+    Computes protected inline spans (code/links) from the **line start** (so an offset landing
+    inside a code span is known to be inside it) and suffix pointers for strong/weak terminators
+    outside protected spans. Turns K tool offsets on a long line from O(K·L) re-scans into
+    O(L) once + O(log n) lookups (keeps the gateway event loop responsive on long single-line output).
+    """
+
+    def __init__(self, text: str, line_start: int, content_end: int) -> None:
+        self.line_start = line_start
+        self.content_end = content_end
+        self.spans = [(m.start(), m.end()) for m in _PROTECTED_SPAN_RE.finditer(text, line_start, content_end)]
+        strong_positions: list[int] = []
+        strong_ends: list[int] = []
+        weak_positions: list[int] = []
+        weak_ends: list[int] = []
+        si = 0
+        i = line_start
+        while i < content_end:
+            while si < len(self.spans) and self.spans[si][1] <= i:
+                si += 1
+            if si < len(self.spans) and self.spans[si][0] <= i < self.spans[si][1]:
+                i = self.spans[si][1]
+                continue
+            ch = text[i]
+            is_term, is_strong = _terminator_at(text, i, ch, content_end)
+            if is_term and is_strong:
+                strong_positions.append(i)
+                strong_ends.append(_after_terminator(text, i, content_end, sweep_strong=True))
+            elif is_term:
+                weak_positions.append(i)
+                weak_ends.append(_after_terminator(text, i, content_end, sweep_strong=False))
+            i += 1
+        self._strong_positions, self._strong_ends = strong_positions, strong_ends
+        self._weak_positions, self._weak_ends = weak_positions, weak_ends
+
+    def span_end_containing(self, pos: int) -> Optional[int]:
+        for start, end in self.spans:
+            if start > pos:
+                break
+            if start <= pos < end:
+                return end
+        return None
+
+    def span_end_strictly_inside(self, pos: int) -> Optional[int]:
+        """Span end when ``pos`` sits strictly inside a span (``start < pos < end``); at ``start``
+        the offset still precedes the span, so boundary offsets there stay untouched."""
+        for start, end in self.spans:
+            if start >= pos:
+                break
+            if start < pos < end:
+                return end
+        return None
+
+    def snap_from(self, pos: int) -> int:
+        start = self.span_end_containing(pos) or pos
+        k = bisect.bisect_left(self._strong_positions, start)
+        if k < len(self._strong_positions):
+            return self._strong_ends[k]
+        k = bisect.bisect_left(self._weak_positions, start)
+        if k < len(self._weak_positions):
+            return self._weak_ends[k]
+        return self.content_end
+
+
+def _after_terminator(text: str, i: int, content_end: int, *, sweep_strong: bool) -> int:
+    j = i + 1
+    if sweep_strong:
+        while j < content_end and text[j] in _STRONG_RUN_CHARS:
+            if text[j] == "." and _is_abbreviation_at(text, j):
+                break
+            j += 1
+    while j < content_end and text[j] in _SENT_CLOSERS:
+        j += 1
+    return j
+
+
+def _terminator_at(text: str, i: int, ch: str, content_end: int) -> tuple[bool, bool]:
+    """Return ``(is_terminator, is_strong)`` for ``text[i]``."""
+    if ch in _ZH_STRONG_END:
+        return True, True
+    if ch in _ZH_WEAK_END:
+        return True, False
+    if ch not in _ASCII_SENT_END:
+        return False, False
+    if ch == "." and _is_abbreviation_at(text, i):
+        return False, False
+    if i + 1 < content_end and _is_ascii_cont(text[i + 1]):
+        return False, False
+    return True, ch in _ASCII_STRONG_END
+
+
+def _snap_mid_sentence(
+    text: str,
+    pos: int,
+    *,
+    line_cache: Optional[dict[tuple[int, int], _LineSnapIndex]] = None,
+) -> int:
+    """Move a mid-sentence tool offset past the sentence/line it landed inside.
+
+    Offsets already on a boundary (before any prose, right after a newline, or immediately after
+    a completed sentence) stay untouched. Within the current line, scanning skips protected
+    inline spans (code/links; an offset inside a span moves to the span's end first),
+    abbreviations and ASCII continuations, and prefers a strong sentence end (。.！？…) over weak
+    punctuation (：；); repeated terminators are consumed as a unit, followed only by asymmetric
+    closers. With no terminator, snap to line end (before CR). Pass ``line_cache`` to reuse
+    per-line scan indexes across tool offsets in one render.
+    """
+    n = len(text)
+    if pos <= 0 or pos >= n or text[pos - 1] == "\n":
+        return pos
+    on_boundary = _ends_with_sentence_end(text[:pos], text[pos])
+    line_start = text.rfind("\n", 0, pos) + 1
+    # Only positions near span-opening tokens (including one starting right at pos, so the +4
+    # lookahead covers a leading backtick/bracket/<at) can sit inside a protected span; identical
+    # fast-path rule for cached and uncached calls keeps both modes consistent.
+    window = text[line_start : min(n, pos + 4)]
+    maybe_in_span = ("`" in window) or ("[" in window) or ("<at" in window)
+    if on_boundary and not maybe_in_span:
+        return pos
+    line_end = text.find("\n", pos)
+    line_end = n if line_end == -1 else line_end
+    content_end = line_end
+    while content_end > line_start and text[content_end - 1] == "\r":
+        content_end -= 1
+    if content_end <= pos:
+        # Never step an offset backwards (e.g. inside consecutive '\r' before '\n').
+        return max(pos, content_end)
+    key = (line_start, content_end)
+    if line_cache is not None and key in line_cache:
+        idx = line_cache[key]
+    else:
+        idx = _LineSnapIndex(text, line_start, content_end)
+        if line_cache is not None:
+            line_cache[key] = idx
+    if on_boundary:
+        if idx.span_end_strictly_inside(pos) is None:
+            return pos
+    return idx.snap_from(pos)
+
+
 def _format_tool_chips(entries: list[dict[str, Any]], *, max_chips: int = 8) -> str:
     """Render tool entries as a compact row of Card 2.0 text_tag chips.
 
@@ -1047,6 +1251,8 @@ class CardStreamSession:
         """
         n = len(stream_slice)
         buckets: dict[int, list[dict[str, Any]]] = {}
+        last_pos = 0
+        line_cache: dict[tuple[int, int], _LineSnapIndex] = {}
         for idx in range(min_entry_index, len(self._tool_entries)):
             entry = self._tool_entries[idx]
             raw_off = self._tool_offsets[idx] if idx < len(self._tool_offsets) else base + n
@@ -1056,10 +1262,16 @@ class CardStreamSession:
             if exclude_offsets_before is not None and raw_off < exclude_offsets_before:
                 continue
             pos = max(0, min(raw_off - base, n))
+            pos = _snap_mid_sentence(stream_slice, pos, line_cache=line_cache)
             while pos < n and stream_slice[pos] == "\n":
                 pos += 1
             if _open_fence_state_at(stream_slice[:pos]) is not None:
                 pos = _after_open_fence_close(stream_slice, pos)
+            # Chronology invariant (entries arrive in execution order): snapping must never
+            # place an earlier-started tool after a later-started tool's position; co-locate
+            # instead (they merge into one chip row in execution order).
+            pos = max(pos, last_pos)
+            last_pos = pos
             buckets.setdefault(pos, []).append(entry)
         segs: list[tuple[str, str]] = []
         cursor = 0
