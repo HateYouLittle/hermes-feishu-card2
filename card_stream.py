@@ -472,6 +472,123 @@ def _current_session_key() -> str:
         return ""
 
 
+# Strict open_id shape for completion-notify mentions (prevents attribute/markup injection; no spaces/quotes).
+_SAFE_NOTIFY_OPEN_ID_RE = re.compile(r"ou_[A-Za-z0-9_-]{1,128}")
+_CARD2_PLATFORM_NAME = "feishu_card2"
+
+
+def _safe_notify_open_id(candidate: Any) -> Optional[str]:
+    cid = str(candidate or "").strip()
+    return cid if _SAFE_NOTIFY_OPEN_ID_RE.fullmatch(cid) else None
+
+
+_UNSET_SENTINEL = object()
+
+
+def _read_session_var(name: str) -> tuple[Optional[bool], str]:
+    """Read a core session var via the ONLY published API (``get_session_env``, Catalog Rule 9).
+
+    Returns ``(present, value)``:
+      * ``present=True`` — context carries a value (possibly ``""`` for cleared/ambiguous), or a
+        known published-only residual: when this context NEVER bound/reset the variable AND the
+        process environment exported it, core's documented fallback yields the exported string
+        (cannot be distinguished through the published API alone; Hermes core currently
+        publishes only ``get_session_env`` — tracked for upstream publication of a bound-only
+        reader; such an exported mirror also acts like a bound turn, see resolver notes).
+      * ``present=False`` — no bound value in this context (and nothing mirrored in the process
+        environment): a private sentinel default avoids reading ``os.environ`` here.
+      * ``present=None`` — reading raised (NOT ImportError, which returns ``False`` as an old
+        core): callers must distinguish this from absence so a failed actor read FAILS CLOSED
+        instead of falling into legacy index/USER_ID attribution. Never imports unpublished symbols.
+    """
+    try:
+        from gateway.session_context import get_session_env
+    except ImportError:
+        return False, ""
+    try:
+        raw = get_session_env(name, _UNSET_SENTINEL)
+    except Exception:  # noqa: BLE001 - distinguish read error from absence (fail-closed)
+        return None, ""
+    if raw is _UNSET_SENTINEL:
+        return False, ""
+    return True, ("" if raw is None else str(raw))
+
+
+def _bound_card2_context_state() -> Optional[bool]:
+    """True when THIS context binds a ``feishu_card2`` turn; False when a foreign platform is
+    bound (never attribute cross-platform); None when unbound or unreadable (see
+    ``_read_session_var`` for the published-API residual on exported environments)."""
+    present, platform = _read_session_var("HERMES_SESSION_PLATFORM")
+    if not present:  # False (absent) or None (read error): treat as unbound here
+        return None
+    platform = platform.strip().lower()
+    if not platform:
+        return None
+    return platform == _CARD2_PLATFORM_NAME
+
+
+def _resolve_card2_session_initiator(adapter: Any, reply_to: Optional[str]) -> Optional[str]:
+    """Resolve the running turn's requester for BOTH ``completion_notify`` @ and group Stop
+    ownership (published core API only — ``gateway.session_context.get_session_env``; no core
+    edits, no unpublished imports).
+
+    Sessions created without a usable ``reply_to`` (DM/non-reply turns, card-id reply anchors)
+    previously left ``initiator_id=None`` (no @). Attribution rules:
+
+    * Foreign platform bound -> ``None`` (never attribute/mention across platforms).
+    * Nothing bound here (or cleared context) -> explicit ``reply_to`` lookup only (post-gating
+      adapter sender index; core binds ``reply_to`` to the inbound event's message id).
+    * Bound card2 turn with a bound actor variable -> the core's authoritative
+      ``HERMES_SESSION_ACTOR_ID`` wins (explicit ``actor_id`` or ``user_id`` default; updated for
+      drained follow-ups). Core clears it to ``""`` when another sender's steer/redirect joins
+      the running turn (forced BEFORE any env fallback) -> empty/invalid yields ``None``
+      (ambiguous: no @ AND no single-owner Stop lockout; never guesses from stale ``USER_ID`` or
+      old message indexes).
+    * Published-API residual: if a variable was NEVER bound/reset here AND the process exported
+      ``HERMES_SESSION_*``, core's fallback acts like a bound turn (also overriding explicit
+      ``reply_to`` attribution) — tracked for upstream publication of a bound-only reader.
+    * Older core where the actor var is absent/unbound (sentinel) -> bound
+      ``HERMES_SESSION_MESSAGE_ID`` via the sender index, else bound ``HERMES_SESSION_USER_ID``
+      (both strictly validated).
+    """
+    try:
+        lookup = getattr(adapter, "lookup_sender_for_message", None)
+
+        def _from_index(mid: Optional[str]) -> Optional[str]:
+            if not callable(lookup):
+                return None
+            m = str(mid or "").strip()
+            return _safe_notify_open_id(lookup(m)) if m else None
+
+        state = _bound_card2_context_state()
+        if state is False:
+            return None
+        explicit = _from_index(reply_to)
+        if state is not True:
+            return explicit
+        actor_present, actor = _read_session_var("HERMES_SESSION_ACTOR_ID")
+        if actor_present is None:
+            # Read error (vs absent): FAIL CLOSED (no attribution / no Stop-owner lockout).
+            return None
+        if actor_present:
+            actor = actor.strip()
+            return _safe_notify_open_id(actor) if actor else None
+        mid_present, bound_mid = _read_session_var("HERMES_SESSION_MESSAGE_ID")
+        if mid_present:
+            hit = _from_index(bound_mid)
+            if hit:
+                return hit
+        uid_present, bound_uid = _read_session_var("HERMES_SESSION_USER_ID")
+        return _safe_notify_open_id(bound_uid) if uid_present else None
+    except Exception:  # noqa: BLE001 - best-effort attribution; never fail frame handling
+        return None
+
+
+def _bound_card2_turn_initiator(adapter: Any) -> Optional[str]:
+    """Backward-compatible wrapper: bound-context initiator resolution (no explicit reply_to)."""
+    return _resolve_card2_session_initiator(adapter, None)
+
+
 def _owner_session_key(session: Any) -> str:
     return str(getattr(session, "_owner_session_key", "") or "")
 
@@ -3290,8 +3407,8 @@ class CardStreamSession:
                 if duration_text
                 else ""
             )
-            initiator = self.initiator_id or ""
-            mention = f'<at user_id="{initiator}"></at> ' if initiator.startswith("ou_") else ""
+            initiator = _safe_notify_open_id(self.initiator_id) or ""
+            mention = f'<at user_id="{initiator}"></at> ' if initiator else ""
             text = f"{mention}{t('completion_notify_done', self.language)}{suffix}"
 
             anchor = (
@@ -4712,8 +4829,7 @@ class CardStreamManager:
 
         if session is None or session.state == StreamState.CLOSED:
             settings = self._adapter.behavior_settings
-            lookup_sender = getattr(self._adapter, "lookup_sender_for_message", None)
-            initiator_id = lookup_sender(reply_to) if callable(lookup_sender) and reply_to else None
+            initiator_id = _resolve_card2_session_initiator(self._adapter, reply_to)
             try:
                 loop = asyncio.get_running_loop()
             except RuntimeError:
