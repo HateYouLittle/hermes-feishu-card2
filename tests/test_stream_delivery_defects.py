@@ -179,5 +179,51 @@ class PanelRequestInFlightAtFinalizeTest(_Base):
         self.assertFalse(panel["expanded"], panel["header"]["title"]["content"])
 
 
+def _tables(first: int, last: int) -> str:
+    return "".join(f"Table {i}.\n\n| a | b |\n|---|---|\n| {i} | x |\n\n" for i in range(first, last))
+
+
+def _fenced_chips(body: str) -> list[str]:
+    """Chip rows that ended up inside a code block (rendered as literal tags)."""
+    inside, leaked = False, []
+    for line in body.split("\n"):
+        if line.startswith("```"):
+            inside = not inside
+        elif inside and "<text_tag" in line:
+            leaked.append(line)
+    return leaked
+
+
+class InlineChipMarkdownTest(_Base):
+    """``inline_tool_chips`` splits the body into segments; card-wide rules must still hold."""
+
+    async def _turn(self, **settings):
+        adapter, transport = await make_adapter(
+            self, inline_tool_chips=True, show_thinking=False, footer_stats=False, **settings
+        )
+        turn = Turn(adapter)
+        await turn.settle()
+        return turn, transport
+
+    async def _tool(self, turn):
+        await turn.session.record_tool_start("terminal", {"command": "ls"})
+        await turn.session.record_tool_end("terminal")
+        turn.consumer.on_delta(None)
+        await turn.settle(0.3)
+
+    async def test_table_limit_applies_to_the_whole_card(self):
+        turn, transport = await self._turn()
+        turn.consumer.on_delta(_tables(0, 4))
+        await turn.settle(0.3)
+        await self._tool(turn)
+        turn.consumer.on_delta("\n\n" + _tables(4, 8))
+        await turn.settle(0.5)
+        body = transport.body("c1")
+        self.assertIn("<text_tag", body)
+        self.assertEqual(len(re.findall(r"(?m)^\|---\|---\|$", body)), 5, body)
+        turn.consumer.finish(None)
+        await asyncio.wait_for(turn.task, 10)
+
+
 if __name__ == "__main__":
     unittest.main()

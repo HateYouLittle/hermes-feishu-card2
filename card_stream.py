@@ -18,6 +18,7 @@ from .card_budget import (
     _active_table_header_at,
     _FENCE_LINE_RE,
     _open_fence_state_at,
+    degrade_excess_tables,
     downgrade_invalid_image_refs,
     find_markdown_split_point,
     measure_card_envelope_bytes,
@@ -1364,7 +1365,8 @@ class CardStreamSession:
                 merged += "\n\n" if (prev_kind == "prose" and kind == "prose") else "\n"
             merged += text
             prev_kind = kind
-        return merged
+        # Each segment was capped on its own; the table limit is per card.
+        return degrade_excess_tables(merged)
 
     def _display_segments(
         self,
