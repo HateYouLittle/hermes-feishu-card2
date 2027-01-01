@@ -7,6 +7,7 @@ the plugin package for manifest validation or config checks remains lightweight.
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import http
 import inspect
 import io
@@ -1190,7 +1191,14 @@ class FeishuTransport:
                         except Exception as cb_exc:
                             logger.debug("Failed dispatching on_ws_exit callback: %s", cb_exc)
 
-            thread = threading.Thread(target=_run_ws, name=f"feishu-card2-ws-{self.app_id[:8]}", daemon=True)
+            # A new thread starts with an empty context: carry over the caller's, which holds the
+            # profile's HERMES_HOME and secret scope under a multiplexed gateway.
+            thread = threading.Thread(
+                target=contextvars.copy_context().run,
+                args=(_run_ws,),
+                name=f"feishu-card2-ws-{self.app_id[:8]}",
+                daemon=True,
+            )
             self._ws_thread = thread
             thread.start()
 
