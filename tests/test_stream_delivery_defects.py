@@ -9,7 +9,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from _env_isolation import clear_hermes_session_env  # noqa: E402
-from _stream_harness import Turn, make_adapter  # noqa: E402
+from _stream_harness import PATCH_ELEMENT, PUT_CONTENT, Turn, make_adapter  # noqa: E402
 
 
 def _lines(count: int) -> str:
@@ -68,6 +68,56 @@ class LongAnswerAfterToolRoundTest(_Base):
         shown = _items(transport)
         self.assertEqual(len(shown), len(set(shown)))
         self.assertEqual(len(set(shown)), 1101)
+
+
+class FinalWriteFailureTest(_Base):
+    """A rejected final write degrades to a static send; shown text must not be sent again."""
+
+    async def _run(self, *, preamble: bool, chips: bool, code: int = 230099):
+        adapter, transport = await make_adapter(
+            self, inline_tool_chips=chips, show_thinking=False, footer_stats=False
+        )
+        turn = Turn(adapter)
+        await turn.settle()
+        if preamble:
+            turn.consumer.on_delta("PREAMBLE text.")
+            await turn.settle(0.3)
+        else:
+            turn.consumer.on_delta("ANSWER-P0.")
+            await turn.settle(0.3)
+        await turn.session.record_tool_start("terminal", {"command": "ls"})
+        await turn.session.record_tool_end("terminal")
+        turn.consumer.on_delta(None)
+        turn.consumer.on_delta("\n\nANSWER-P1 already visible.")
+        await turn.settle(0.5)
+        self.assertIn("ANSWER-P1", transport.body("c1"))
+        if code == 200850:
+            # Only this card is dead: the PUT, its retry after reopening, and the PATCH rescue.
+            transport.fail[PUT_CONTENT] = [code, code]
+            transport.fail[PATCH_ELEMENT] = [code]
+        else:
+            transport.fail[PUT_CONTENT] = code
+        await turn.finish("ANSWER-P1 already visible.\n\nANSWER-P2 is new.")
+        return transport
+
+    def _assert_each_once(self, transport, *markers):
+        everything = "\n".join(transport.visible())
+        for marker in markers:
+            self.assertEqual(everything.count(marker), 1, f"{marker}: {transport.visible()}")
+
+    async def test_preamble_then_tool_sends_only_the_unseen_tail(self):
+        transport = await self._run(preamble=True, chips=False)
+        self._assert_each_once(transport, "ANSWER-P1", "ANSWER-P2")
+
+    async def test_inline_chips_send_only_the_unseen_tail(self):
+        for preamble in (True, False):
+            with self.subTest(preamble=preamble):
+                transport = await self._run(preamble=preamble, chips=True)
+                self._assert_each_once(transport, "ANSWER-P1", "ANSWER-P2")
+
+    async def test_stream_timeout_rollover_does_not_drop_the_new_tail(self):
+        transport = await self._run(preamble=True, chips=False, code=200850)
+        self.assertIn("ANSWER-P2", "\n".join(transport.visible()))
 
 
 if __name__ == "__main__":

@@ -414,6 +414,35 @@ def _align_final_with_stream(streamed: str, final: str, committed: int) -> Optio
     return streamed[: best[1]] + body if best[1] >= 0 else None
 
 
+def _visible_prefix_len(shown: str, remaining: str) -> int:
+    """How many leading chars of ``remaining`` the card already shows at the end of ``shown``.
+
+    Both are raw (chip-free) markdown. ``shown`` may carry earlier narration that the
+    authoritative final no longer has, so the match may start at any line of ``shown``.
+    """
+    lead = len(remaining) - len(remaining.lstrip())
+    body = remaining[lead:]
+    visible = shown.rstrip()
+    if not body or not visible:
+        return 0
+    candidates = [visible]
+    # The host and the splitter append a closing fence to an unfinished code block.
+    head, _, last_line = visible.rpartition("\n")
+    if last_line.strip() in {"```", "~~~"}:
+        candidates.append(head.rstrip())
+    for text in candidates:
+        start = 0
+        while start >= 0:
+            chunk = text[start:].lstrip()
+            # A short match in the middle of the card is likely coincidence; resend then.
+            if chunk and (start == 0 or len(chunk) >= 8 or chunk == body.rstrip()):
+                if body.startswith(chunk):
+                    return lead + len(chunk)
+            newline = text.find("\n", start)
+            start = newline + 1 if newline >= 0 else -1
+    return 0
+
+
 def _strip_stream_cursor(text: str) -> str:
     """Remove trailing block cursor characters injected by GatewayStreamConsumer."""
     if not text:
@@ -1161,6 +1190,8 @@ class CardStreamSession:
         self._carry_prefix: str = ""
         self._last_sent_body: str = ""
         self._last_committed_raw_len: int = 0
+        # Chip-free markdown behind ``_last_sent_body``: what the active card really shows.
+        self._last_committed_raw: str = ""
         self._last_put_failed_code: Optional[int] = None
         self._used_fallback_static: bool = False
 
@@ -3049,6 +3080,7 @@ class CardStreamSession:
         self._footer_element_present = False
         self._last_sent_body = ""
         self._last_committed_raw_len = 0
+        self._last_committed_raw = ""
         self._last_put_failed_code = None
         self._reset_live_panel_state()
         include_stop = bool(self.show_stop_button and self.chat_id)
@@ -3237,6 +3269,8 @@ class CardStreamSession:
             if self._last_put_failed_code == ERR_STREAM_TIMEOUT_CLOSED:
                 # Server closed current card and reopen+PATCH failed: preserve uncommitted text and carry prefix.
                 committed = min(self._last_committed_raw_len, len(raw_seg))
+                if not raw_seg.startswith(self._last_committed_raw):
+                    committed = _visible_prefix_len(self._last_committed_raw, raw_seg)
                 if committed <= len(self._carry_prefix):
                     committed = 0
                     carry_next = self._carry_prefix
@@ -3294,6 +3328,7 @@ class CardStreamSession:
 
         self._last_sent_body = head_prepared
         self._last_committed_raw_len = len(raw_seg)
+        self._last_committed_raw = raw_seg
         self._last_body_flush_at = time.monotonic()
         return True
 
@@ -3335,6 +3370,7 @@ class CardStreamSession:
                     self._last_sent_body = full_render or " "
                     head_prepared = full_render
                     self._last_committed_raw_len = len(raw_seg)
+                    self._last_committed_raw = raw_seg
                     self._last_body_flush_at = time.monotonic()
                     return True
                 if pre_write_res == "fallback":
@@ -3387,6 +3423,7 @@ class CardStreamSession:
                         head_prepared = head_r_disp
                         self._last_sent_body = head_r_disp or " "
                         self._last_committed_raw_len = effective_cut
+                        self._last_committed_raw = raw_seg[:effective_cut]
                         if effective_cut >= len(raw_seg) and not effective_carry:
                             # Entire remaining segment landed on the current card — do not open an empty continuation card.
                             self.state = StreamState.STREAMING
@@ -3415,6 +3452,7 @@ class CardStreamSession:
             else:
                 self._last_sent_body = head_prepared or " "
                 self._last_committed_raw_len = effective_cut
+                self._last_committed_raw = raw_seg[:effective_cut]
 
         await self._patch_settings_safe(
             streaming_mode=False,
@@ -3635,13 +3673,12 @@ class CardStreamSession:
     async def _flush_fallback_static(self) -> bool:
         """Level 2 & 3 fallback: send remaining text as static Card 2.0 chunks or plain text."""
         remaining_raw = self._current_raw_segment()
-        committed = min(self._last_committed_raw_len, len(remaining_raw))
-        if (
-            self.card_id
-            and committed > 0
-            and self._last_sent_body
-            and self._render_body(remaining_raw[:committed]) == self._last_sent_body
-        ):
+        committed = (
+            _visible_prefix_len(self._last_committed_raw, remaining_raw)
+            if self.card_id and self._last_sent_body
+            else 0
+        )
+        if committed > 0:
             # The streaming card already shows this prefix: only send the uncommitted tail.
             head_raw = remaining_raw[:committed]
             tail_raw = remaining_raw[committed:]
@@ -3656,7 +3693,7 @@ class CardStreamSession:
                     table_hdr = _active_table_header_at(head_raw, tail_raw)
                     if table_hdr is not None:
                         reopen = f"{table_hdr}\n"
-                remaining_raw = f"{reopen}{tail_raw}"
+                remaining_raw = f"{reopen}{tail_raw.lstrip(chr(10))}"
             if not remaining_raw:
                 self._used_fallback_static = True
                 self.card_id = None
