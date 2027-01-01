@@ -617,6 +617,10 @@ MESSAGES: dict[str, dict[str, str]] = {
         "en": "☤ Hermes Update Prompt",
         "zh": "☤ Hermes 更新确认",
     },
+    "update_prompt_text_hint": {
+        "en": "Reply `/approve` (yes) or `/deny` (no), or type your answer.",
+        "zh": "回复 `/approve`（是）或 `/deny`（否），也可以直接输入答案。",
+    },
     "update_prompt_default_hint": {
         "en": "\n\n*Default:* `{default}`",
         "zh": "\n\n*默认选项：* `{default}`",

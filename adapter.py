@@ -129,6 +129,8 @@ _SEND_UUID_REUSE_WINDOW_S = 180.0
 _SEND_UUID_CACHE_MAX = 512
 # How many other known in-topic messages to try when a reply anchor was recalled.
 _MAX_ANCHOR_FALLBACKS = 3
+# The card itself was refused: a retry is useless, and anything simpler loses its buttons and fields.
+_CARD_REJECTED_KINDS = frozenset({"bad_format", "too_long", "unknown"})
 # How long a message waits for earlier ones of its conversation (attachments still downloading) before it is
 # handed to the host anyway, so a stuck download can never wedge a chat.
 _INBOUND_ORDER_WAIT_S = 60.0
@@ -155,6 +157,8 @@ class _OutboundPart:
     content: str
     plain: str
     msg_type: str = "interactive"
+    # False for prompts that are useless without their controls: report a rejected card instead.
+    degradable: bool = True
     # (reply_to, thread_id, reply_in_thread); None derives it from the delivery's own routing.
     route: Optional[tuple[Optional[str], Optional[str], bool]] = None
 
@@ -1679,7 +1683,7 @@ class FeishuCard2Adapter(BasePlatformAdapter):
                     message_id="" if adopted_id == "__adopted__" else adopted_id,
                 )
         if isinstance(explicit_card, str):
-            part = _OutboundPart(explicit_card, content or "")
+            part = _OutboundPart(explicit_card, content or "", degradable=not meta.get("_card_required"))
             return await self._deliver_parts(
                 _SplitDelivery(chat_id, original_content, [part], reply_to, thread_id)
             )
@@ -1793,6 +1797,7 @@ class FeishuCard2Adapter(BasePlatformAdapter):
                 reply_to=reply_to,
                 reply_in_thread=reply_in_thread,
                 thread_id=thread_id,
+                allow_degrade=part.degradable,
             )
         try:
             res = await self._dispatch_outbound(
@@ -2074,6 +2079,7 @@ class FeishuCard2Adapter(BasePlatformAdapter):
         reply_to: Optional[str],
         reply_in_thread: bool,
         thread_id: Optional[str] = None,
+        allow_degrade: bool = True,
     ) -> SendResult:
         effective_reply_to = reply_to
         effective_thread_id = thread_id
@@ -2152,7 +2158,7 @@ class FeishuCard2Adapter(BasePlatformAdapter):
                         )
                     if not res.ok:
                         err_kind, _retryable = _classify_feishu_send_error(res.code, res.msg)
-                if not res.ok and err_kind in {"bad_format", "too_long", "unknown"}:
+                if not res.ok and allow_degrade and err_kind in _CARD_REJECTED_KINDS:
                     logger.warning(
                         "[feishu_card2] Interactive card send failed (code=%s msg=%s), trying simplified card",
                         res.code,
@@ -3208,6 +3214,7 @@ class FeishuCard2Adapter(BasePlatformAdapter):
             self.remember_chat_type(prompt.chat_id, meta.get("chat_type"))
         meta["card_json"] = json.dumps(card, ensure_ascii=False)
         meta["_skip_subagent_anchor"] = True
+        meta["_card_required"] = True
         return await self.send(prompt.chat_id, prompt.text or command, metadata=meta)
 
     async def send_clarify(
@@ -3236,12 +3243,19 @@ class FeishuCard2Adapter(BasePlatformAdapter):
         )
         meta["card_json"] = json.dumps(card, ensure_ascii=False)
         meta["_skip_subagent_anchor"] = True
+        # Without choices the question alone is answerable, so that card may degrade.
+        meta["_card_required"] = bool(choices)
         # Shared normalization (deduped (label, value) pairs, capped to the checker limit) so cached
         # indices match rendered clr_chk_<i> rows and dict labels are preserved for display answers.
         checker_choices: Optional[list[tuple[str, str]]] = None
         if multi_select and choices:
             checker_choices, _total = clarify_checker_entries(choices)
         res = await self.send(chat_id, question, metadata=meta)
+        if not res.success and choices and getattr(res, "error_kind", None) in _CARD_REJECTED_KINDS:
+            # Core's numbered-text prompt keeps the options answerable; tracking it here keeps the
+            # requester's reply exempt from the group @mention gate.
+            text_meta = {**(metadata or {}), "_skip_subagent_anchor": True, "_skip_adopt": True}
+            res = await super().send_clarify(chat_id, question, choices, clarify_id, session_key, metadata=text_meta)
         if res.success and res.message_id:
             self._action_router.remember_clarify(
                 clarify_id,
@@ -3317,6 +3331,7 @@ class FeishuCard2Adapter(BasePlatformAdapter):
             self.remember_chat_type(chat_id, meta.get("chat_type"))
         meta["card_json"] = json.dumps(card, ensure_ascii=False)
         meta["_skip_subagent_anchor"] = True
+        meta["_card_required"] = True
         res = await self.send(chat_id, picker_title, metadata=meta)
         if res.success:
             if res.message_id:
@@ -3359,6 +3374,7 @@ class FeishuCard2Adapter(BasePlatformAdapter):
             self.remember_chat_type(chat_id, meta.get("chat_type"))
         meta["card_json"] = json.dumps(card, ensure_ascii=False)
         meta["_skip_subagent_anchor"] = True
+        meta["_card_required"] = True
         res = await self.send(chat_id, resolved_title, metadata=meta)
         if res.success:
             if res.message_id:
@@ -3406,6 +3422,7 @@ class FeishuCard2Adapter(BasePlatformAdapter):
             self.remember_chat_type(chat_id, meta.get("chat_type"))
         meta["card_json"] = json.dumps(card, ensure_ascii=False)
         meta["_skip_subagent_anchor"] = True
+        meta["_card_required"] = True
         res = await self.send(chat_id, message or resolved_title, metadata=meta)
         if res.success:
             if res.message_id:
@@ -3449,6 +3466,7 @@ class FeishuCard2Adapter(BasePlatformAdapter):
             self.remember_chat_type(chat_id, meta.get("chat_type"))
         meta["card_json"] = json.dumps(card, ensure_ascii=False)
         meta["_skip_subagent_anchor"] = True
+        meta["_card_required"] = True
         res = await self.send(chat_id, t("vault_code_card_title", lang), metadata=meta)
         if res.success:
             if res.message_id:
@@ -3482,7 +3500,8 @@ class FeishuCard2Adapter(BasePlatformAdapter):
             self.remember_chat_type(chat_id, meta.get("chat_type"))
         meta["card_json"] = json.dumps(card, ensure_ascii=False)
         meta["_skip_subagent_anchor"] = True
-        res = await self.send(chat_id, prompt or t("update_prompt_card_title", lang), metadata=meta)
+        fallback = f"{prompt or t('update_prompt_card_title', lang)}\n\n{t('update_prompt_text_hint', lang)}"
+        res = await self.send(chat_id, fallback, metadata=meta)
         if not res.success:
             self._restore_active_update_prompt(prompt_id, chat_id, prev_prompt)
         return res
