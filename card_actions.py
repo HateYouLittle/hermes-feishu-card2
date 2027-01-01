@@ -1622,6 +1622,12 @@ class CardActionRouter:
         key_for = getattr(self._adapter, "_source_session_key", None)
         return not owner_key or not callable(key_for) or key_for(source) == owner_key
 
+    def _card_turn_is_over(self, session: Any) -> bool:
+        """Whether the host has no turn in flight for the session that owns the clicked card."""
+        owner_key = str(getattr(session, "_owner_session_key", "") or "")
+        running = getattr(self._adapter, "_active_sessions", None)
+        return bool(owner_key) and isinstance(running, dict) and owner_key not in running
+
     def _handle_stream_stop(self, ctx: CardCallbackContext) -> Any:
         lang = self._language
         expected_chat_id = str(ctx.action_value.get("chat_id") or "").strip()
@@ -1697,6 +1703,26 @@ class CardActionRouter:
             reply_to_message_id=ctx.open_message_id or None,
             allow_gateway_control=True,
         )
+
+        # A leftover card: dispatching /stop for an idle session would stop other people's runs.
+        if self._card_turn_is_over(active_session):
+
+            async def _close_leftover_card() -> None:
+                # A card parked for its final answer is finalized by its own fallback timer.
+                if active_session in stream_mgr._pending_final_cards.values():
+                    return
+                await stream_mgr.interrupt_for_chat(
+                    chat_id,
+                    thread_id=thread_id,
+                    reason=t("stream_interrupted", lang),
+                    expected_card_message_id=ctx.open_message_id,
+                )
+
+            self._schedule_on_main_loop(_close_leftover_card)
+            return build_callback_response(
+                toast_text=t("stream_stop_already_done_toast", lang),
+                toast_type="info",
+            )
 
         async def _trigger_stop() -> None:
             try:

@@ -175,5 +175,46 @@ class TestStreamingStopButton(unittest.IsolatedAsyncioTestCase):
         adapter.handle_message.assert_not_awaited()
 
 
+class TestStopOnCardWhoseTurnIsOver(unittest.IsolatedAsyncioTestCase):
+    """``/stop`` for a session with no running turn makes the host stop every run in the chat."""
+
+    async def _card(self, *, running: bool):
+        adapter, _calls = _make_adapter()
+        adapter._main_loop = asyncio.get_running_loop()
+        self.assertTrue(await adapter.send_stream_frame("output", finalize=False, chat_id="oc_dm"))
+        sess = adapter._stream_manager._sessions[("oc_dm", "")]
+        source = adapter._action_router._build_event_source(
+            chat_id="oc_dm", chat_type="dm", user_id="ou_owner", thread_id=None, message_id="m"
+        )
+        sess._owner_session_key = adapter._source_session_key(source)
+        sess.initiator_id = "ou_owner"
+        other = "agent:main:feishu_card2:group:oc_dm:ou_other"
+        adapter._active_sessions[sess._owner_session_key if running else other] = asyncio.Event()
+        return adapter, sess
+
+    async def _click(self, adapter):
+        resp = adapter._action_router.handle_action_sync(_stop_cb(clicker="ou_owner", chat_id="oc_dm"))
+        await asyncio.sleep(0.05)
+        return resp
+
+    async def test_leftover_card_is_closed_without_dispatching_stop(self) -> None:
+        adapter, sess = await self._card(running=False)
+        await self._click(adapter)
+        adapter.handle_message.assert_not_awaited()
+        self.assertEqual(sess.state, StreamState.CLOSED)
+
+    async def test_card_parked_for_its_final_answer_is_left_to_finish(self) -> None:
+        adapter, sess = await self._card(running=False)
+        adapter._stream_manager._pending_final_cards[("oc_dm", "")] = sess
+        await self._click(adapter)
+        adapter.handle_message.assert_not_awaited()
+        self.assertEqual(sess.state, StreamState.STREAMING)
+
+    async def test_running_turn_still_gets_stop(self) -> None:
+        adapter, _sess = await self._card(running=True)
+        await self._click(adapter)
+        adapter.handle_message.assert_awaited_once()
+
+
 if __name__ == "__main__":
     unittest.main()
