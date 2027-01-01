@@ -14,6 +14,7 @@ from _stream_harness import (  # noqa: E402
     PATCH_ELEMENT,
     POST_ELEMENTS,
     PUT_CONTENT,
+    ServerTransport,
     Turn,
     make_adapter,
     make_session,
@@ -223,6 +224,78 @@ class InlineChipMarkdownTest(_Base):
         self.assertEqual(len(re.findall(r"(?m)^\|---\|---\|$", body)), 5, body)
         turn.consumer.finish(None)
         await asyncio.wait_for(turn.task, 10)
+
+
+_CODE = "".join("x = %d\n" % i for i in range(700))
+
+
+def _code_outside_fence(body: str) -> list[str]:
+    inside, outside = False, []
+    for line in body.split("\n"):
+        if line.startswith("```"):
+            inside = not inside
+        elif not inside and line.startswith("x = "):
+            outside.append(line)
+    return outside
+
+
+class InlineChipFenceTest(_Base):
+    def _session(self, **kwargs):
+        transport = ServerTransport()
+        session = make_session(
+            transport, inline_tool_chips=True, show_thinking=False, show_tool_timeline=False,
+            footer_stats=False, **kwargs,
+        )
+        self.addCleanup(session._cancel_timers)
+        return session, transport
+
+    async def _tool(self, session):
+        await session.record_tool_start("terminal", {"command": "ls"})
+        await session.record_tool_end("terminal")
+        await asyncio.sleep(0.2)
+
+    def _assert_clean(self, transport):
+        live = f"c{len(transport.cards)}"
+        for card_id in transport.cards:
+            body = transport.body(card_id)
+            if card_id != live:  # sealed cards are never written again
+                self.assertEqual(body.count("```") % 2, 0, f"{card_id} unbalanced: {body[-200:]!r}")
+            self.assertEqual(_fenced_chips(body), [], card_id)
+            self.assertEqual(_code_outside_fence(body), [], card_id)
+
+    async def test_rollover_after_a_tool_keeps_the_head_card_fence_closed(self):
+        session, transport = self._session(max_card_bytes=5000)
+        await session.handle_frame("Let me check.\n\n")
+        await self._tool(session)
+        await session.handle_frame("Let me check.\n\nScript:\n\n```python\n" + _CODE)
+        await asyncio.sleep(0.2)
+        self.assertGreater(len(transport.cards), 1)
+        self._assert_clean(transport)
+
+    async def test_tool_inside_an_open_fence_stays_outside_the_code_block(self):
+        for size in (5000, 28000):
+            with self.subTest(max_card_bytes=size):
+                session, transport = self._session(max_card_bytes=size)
+                await session.handle_frame("Script:\n\n```python\nx = 1\n")
+                await self._tool(session)
+                await session.handle_frame("Script:\n\n```python\nx = 1\n" + _CODE[:6000])
+                await asyncio.sleep(0.2)
+                for card_id in transport.cards:
+                    self.assertEqual(_fenced_chips(transport.body(card_id)), [], card_id)
+                    self.assertEqual(_code_outside_fence(transport.body(card_id)), [], card_id)
+
+    async def test_tool_on_a_continuation_card_keeps_the_carried_fence(self):
+        session, transport = self._session(max_card_bytes=5000)
+        head = "Script:\n\n```python\n" + _CODE[:5000]
+        await session.handle_frame(head)
+        await asyncio.sleep(0.2)
+        self.assertGreater(len(transport.cards), 1)
+        await self._tool(session)
+        await session.handle_frame(head + _CODE[5000:5600] + "```\n\nDone.")
+        await asyncio.sleep(0.2)
+        last = transport.body(f"c{len(transport.cards)}")
+        self.assertIn("<text_tag", last)
+        self._assert_clean(transport)
 
 
 if __name__ == "__main__":

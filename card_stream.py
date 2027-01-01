@@ -1348,6 +1348,13 @@ class CardStreamSession:
         segs = self._display_segments(seg_raw, stream_base=stream_base, compose_interim=compose_interim)
         return self._render_segments(segs)
 
+    def _render_head_with_chips(self, head_raw: str) -> str:
+        """Render the slice that stays on a card being rolled over, closing any open fence."""
+        fence = _open_fence_state_at(head_raw)
+        if fence is not None:
+            head_raw = f"{head_raw.rstrip()}\n{fence[0]}"
+        return self._render_with_chips(head_raw, compose_interim=False)
+
     def _render_segments(self, segments: list[tuple[str, str]], *, escape_tags: bool = False) -> str:
         out: list[tuple[str, str]] = []
         for kind, text in segments:
@@ -1377,15 +1384,18 @@ class CardStreamSession:
     ) -> list[tuple[str, str]]:
         """Build ``[("prose"|"chips", text)]`` for a chip-free segment.
 
-        Carry prefix (fence/table continuation added by rollover) is never spliced into: chips
-        apply only to the live stream slice, mapped by stream offsets relative to ``stream_base``.
+        A carry prefix (fence/table continuation added by rollover) stays in one segment with the
+        text it opens, and chips are never placed inside it; tool offsets are stream offsets
+        relative to ``stream_base``.
         """
         base = self.segment_start_offset if stream_base is None else stream_base
         carry = self._carry_prefix if stream_base is None else ""
-        rest = seg_raw[len(carry):] if (carry and seg_raw.startswith(carry)) else seg_raw
         segs: list[tuple[str, str]] = []
-        if carry:
-            segs.append(("prose", carry.rstrip("\n")))
+        if carry and seg_raw.startswith(carry):
+            # Rendering the carry on its own would close its fence and leave the code unfenced.
+            return self._splice_chips_segments(
+                seg_raw, base=base - len(carry), exclude_offsets_before=base, carry_len=len(carry)
+            )
         if compose_interim and self._interim_body_parts and base == 0:
             # Interim narration mode: marks record how many tool entries ran before each paragraph;
             # remaining tool entries splice into the raw stream tail by offset.
@@ -1415,7 +1425,7 @@ class CardStreamSession:
                 )
             )
             return segs
-        segs.extend(self._splice_chips_segments(rest, base=base))
+        segs.extend(self._splice_chips_segments(seg_raw, base=base))
         return segs
 
     def _splice_chips_segments(
@@ -1425,8 +1435,9 @@ class CardStreamSession:
         base: int,
         min_entry_index: int = 0,
         exclude_offsets_before: Optional[int] = None,
+        carry_len: int = 0,
     ) -> list[tuple[str, str]]:
-        """Interleave chip segments into a raw stream slice (chip-free, carry excluded).
+        """Interleave chip segments into a raw stream slice (chip-free).
 
         Never snaps backwards across already-rendered prose; advances past newlines at the offset;
         defers a bucket that lands inside an open code fence to just past that fence's close
@@ -1445,6 +1456,8 @@ class CardStreamSession:
             if exclude_offsets_before is not None and raw_off < exclude_offsets_before:
                 continue
             pos = max(0, min(raw_off - base, n))
+            if pos <= carry_len:
+                pos = 0  # ran before this card's text: go above the reopened fence/table header
             pos = _snap_mid_sentence(stream_slice, pos, line_cache=line_cache)
             while pos < n and stream_slice[pos] == "\n":
                 pos += 1
@@ -1475,6 +1488,10 @@ class CardStreamSession:
         if pending:
             chips = _format_tool_chips(pending)
             if chips:
+                # Chips deferred to the end of an unclosed code block go after a closing fence.
+                fence = _open_fence_state_at(stream_slice)
+                if fence is not None and segs and segs[-1][0] == "prose":
+                    segs[-1] = ("prose", f"{segs[-1][1].rstrip()}\n{fence[0]}")
                 segs.append(("chips", chips))
         if stream_slice[cursor:].strip():
             segs.append(("prose", stream_slice[cursor:]))
@@ -3396,7 +3413,7 @@ class CardStreamSession:
             head_display = (
                 head_prepared
                 if (is_final or not self._chips_active() or pre_write_res is not None)
-                else self._render_with_chips(raw_seg[:cut], compose_interim=False)
+                else self._render_head_with_chips(raw_seg[:cut])
             )
             write_res = (
                 pre_write_res
@@ -3426,7 +3443,7 @@ class CardStreamSession:
                     head_r_disp = (
                         head_r
                         if (is_final or not self._chips_active())
-                        else self._render_with_chips(raw_seg[:cut_r], compose_interim=False)
+                        else self._render_head_with_chips(raw_seg[:cut_r])
                     )
                     retry_res = await self._put_content_with_recovery(EL_MD_BODY, head_r_disp or " ")
                     if retry_res == "ok":
