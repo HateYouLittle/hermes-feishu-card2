@@ -6,6 +6,7 @@ import asyncio
 import bisect
 import json
 import logging
+import os
 import re
 import time
 import uuid
@@ -387,6 +388,30 @@ def _clip_tool_entry_line_utf8(entry: dict[str, str], max_bytes: int) -> str:
     if avail_preview <= 4:
         return _clip_head_utf8(base, max_bytes, suffix="")
     return f"{prefix}{_clip_head_utf8(preview, avail_preview)}{suffix}"
+
+
+def _align_final_with_stream(streamed: str, final: str, committed: int) -> Optional[str]:
+    """Rebase ``final`` onto the cumulative ``streamed`` text, keeping its first ``committed`` chars.
+
+    After a tool round the authoritative final is only the last model response (stripped), while
+    the stream also holds earlier narration and the host's ``\n\n`` break. Finds where ``final``
+    starts inside ``streamed`` and returns ``streamed[:start] + final``, or ``None`` when no start
+    leaves the already-committed prefix unchanged.
+    """
+    body = final.strip()
+    if not body:
+        return None
+    probe = body[:16]
+    best: tuple[int, int] = (0, -1)  # (common length, start)
+    start = streamed.find(probe)
+    while start >= 0:
+        head = streamed[:start].rstrip(" \t")
+        if not head or head.endswith("\n"):
+            common = len(os.path.commonprefix((streamed[start : start + len(body)], body)))
+            if start + common >= committed:
+                best = max(best, (common, start))
+        start = streamed.find(probe, start + 1)
+    return streamed[: best[1]] + body if best[1] >= 0 else None
 
 
 def _strip_stream_cursor(text: str) -> str:
@@ -2186,6 +2211,14 @@ class CardStreamSession:
         else:
             self._stream_tail_text = clean_text or ""
         if self.segment_start_offset > 0:
+            aligned = (
+                _align_final_with_stream(self.full_text, clean_text, self.segment_start_offset)
+                if finalize
+                else None
+            )
+            if aligned is not None:
+                self.full_text = aligned
+                return
             prefix_probe = self.full_text[: min(64, self.segment_start_offset)]
             if len(clean_text) < self.segment_start_offset or (
                 prefix_probe and not clean_text.startswith(prefix_probe)
