@@ -39,6 +39,7 @@ class ServerTransport:
     def __init__(self) -> None:
         self.calls: list[tuple[str, str | None]] = []
         self.cards: dict[str, dict] = {}
+        self.sequences: dict[str, list[int]] = {}  # accepted writes only
         self.msgs: list[tuple[str, str]] = []
         self.delay: dict[str, float] = {}
         # kind -> error code (always fails) or list of codes (consumed one per call)
@@ -82,6 +83,8 @@ class ServerTransport:
         else:
             card = self.cards[paths["card_id"]]
             els = card["els"]
+            if body and "sequence" in body:
+                self.sequences.setdefault(paths["card_id"], []).append(body["sequence"])
             if kind == PUT_CONTENT:
                 els.setdefault(element_id, {})["content"] = body["content"]
             elif kind == SETTINGS:

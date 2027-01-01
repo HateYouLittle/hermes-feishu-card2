@@ -7,6 +7,7 @@ import re
 import sys
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from _env_isolation import clear_hermes_session_env  # noqa: E402
@@ -16,11 +17,13 @@ from _stream_harness import (  # noqa: E402
     PATCH_ELEMENT,
     POST_ELEMENTS,
     PUT_CONTENT,
+    SETTINGS,
     ServerTransport,
     Turn,
     make_adapter,
     make_session,
 )
+from hermes_feishu_card2 import card_stream  # noqa: E402
 from hermes_feishu_card2.turn_registry import dispatch_lifecycle_hook  # noqa: E402
 
 
@@ -401,6 +404,21 @@ class RolloverAfterInterimProseTest(_Base):
                     shown = "".join(transport.body(c) for c in transport.cards)
                     shown = "".join(shown.replace("INTERIM note.", "").split())
                     self.assertEqual(shown, "".join(words.split()))
+
+
+class CloseStreamingModeRetryTest(_Base):
+    async def test_card_leaves_streaming_mode_after_repeated_rate_limits(self):
+        transport = ServerTransport()
+        session = make_session(transport)
+        self.addCleanup(session._cancel_timers)
+        await session.handle_frame("partial")
+        transport.fail[SETTINGS] = [99991400] * 3  # outlasts the inline retries
+        with patch.object(card_stream, "_SETTINGS_CLOSE_RETRY_DELAYS_S", (0.05, 0.05), create=True):
+            self.assertTrue(await session.handle_frame("final", finalize=True))
+            await asyncio.sleep(0.5)
+        self.assertFalse(transport.cards["c1"]["streaming"])
+        sequences = [seq for seq in transport.sequences["c1"]]
+        self.assertEqual(sequences, sorted(sequences))
 
 
 if __name__ == "__main__":

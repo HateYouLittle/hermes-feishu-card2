@@ -100,6 +100,8 @@ _MAX_INTERIM_BODY_PARTS = 64
 _MAX_INTERIM_BODY_CHARS = 64 * 1024
 _MAX_ROLLOVER_DEPTH = 12
 _SESSION_IDLE_TTL_S = 30 * 60.0
+# Background retries for a failed streaming_mode=False (the card would stay on "generating").
+_SETTINGS_CLOSE_RETRY_DELAYS_S = (2.0, 5.0, 15.0, 30.0)
 
 _PRIMARY_ARG_KEYS = (
     "command",
@@ -3079,7 +3081,7 @@ class CardStreamSession:
                 )
                 final_body = f"{trimmed_seg}\n\n{notice_block}" if trimmed_seg.strip() else notice_block
             await self._put_content_with_recovery(EL_MD_BODY, final_body)
-            await self._patch_settings_safe(streaming_mode=False, summary=resolved_reason)
+            await self._close_streaming_mode(resolved_reason)
             await self._remove_stop_bar_locked()
             try:
                 await self._finalize_panel_after_close_locked()
@@ -3494,9 +3496,8 @@ class CardStreamSession:
                 self._last_committed_raw_len = effective_cut
                 self._last_committed_raw = raw_seg[:effective_cut]
 
-        await self._patch_settings_safe(
-            streaming_mode=False,
-            summary=_short_summary(head_prepared) if head_prepared else t("stream_part_summary", self.language, part=self._part_index),
+        await self._close_streaming_mode(
+            _short_summary(head_prepared) if head_prepared else t("stream_part_summary", self.language, part=self._part_index)
         )
         await self._remove_stop_bar_locked()
         had_status = bool(self._status_notice)
@@ -3585,7 +3586,7 @@ class CardStreamSession:
                 if self._last_sent_body
                 else t("stream_summary_completed", self.language)
             )
-            await self._patch_settings_safe(streaming_mode=False, summary=summary)
+            await self._close_streaming_mode(summary)
             await self._remove_stop_bar_locked()
             if self._panel_inserted or had_status or not self._status_deleted:
                 await self._finalize_panel_after_close_locked()
@@ -3632,7 +3633,7 @@ class CardStreamSession:
 
             seg = self._last_sent_body or self._render_body(self._current_raw_segment())
             summary = _short_summary(seg) or t("stream_summary_completed", self.language)
-            await self._patch_settings_safe(streaming_mode=False, summary=summary)
+            await self._close_streaming_mode(summary)
             await self._remove_stop_bar_locked()
             await self._finalize_panel_after_close_locked()
             await self._clear_hidden_notice_and_finalize_footer_locked(compute_stats=self.footer_stats)
@@ -4648,6 +4649,40 @@ class CardStreamSession:
                 res.msg,
             )
         return res.ok
+
+    async def _close_streaming_mode(self, summary: str) -> None:
+        """Turn streaming mode off for a card that is done, retrying in the background if needed."""
+        if await self._patch_settings_safe(streaming_mode=False, summary=summary) or not self.card_id:
+            return
+        task = asyncio.create_task(self._retry_close_streaming(self.card_id, self._sequence, summary))
+        self._bg_tasks.add(task)
+        task.add_done_callback(self._bg_tasks.discard)
+
+    async def _retry_close_streaming(self, card_id: str, last_sequence: int, summary: str) -> None:
+        settings = build_settings_payload(
+            streaming_mode=False,
+            summary=summary,
+            lang=self.language,
+            width_mode=self.card_width_mode,
+        )
+        for delay_s in _SETTINGS_CLOSE_RETRY_DELAYS_S:
+            await asyncio.sleep(delay_s)
+            if card_id == self.card_id:
+                sequence = self._next_sequence()  # later writes to this card must stay ahead
+            else:
+                # Rolled over or detached: skip past the writes that followed the failure.
+                last_sequence += 100
+                sequence = last_sequence
+            res = await self._cardkit_request(
+                "PATCH",
+                "/open-apis/cardkit/v1/cards/:card_id/settings",
+                paths={"card_id": card_id},
+                body={"settings": settings, "sequence": sequence},
+                with_sequence=False,
+            )
+            if res.ok:
+                return
+        logger.warning("[feishu_card2] card=%s may still show as generating: settings retries failed", card_id)
 
     def _schedule_body_flush(self, delay_s: float) -> None:
         if self._pending_flush_task is not None and not self._pending_flush_task.done():
