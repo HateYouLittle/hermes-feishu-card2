@@ -326,7 +326,9 @@ def _resolve_inbound_thread_id(message: Any, *, is_group: bool) -> Optional[str]
     has_thread_attr = hasattr(message, "thread_id")
 
     if native_thread_id:
-        return root_id or native_thread_id
+        # Only ``om_`` ids leave this adapter: a topic's first post has no root, so it names the topic itself.
+        message_id = str(getattr(message, "message_id", "") or "").strip()
+        return next((i for i in (root_id, message_id) if i and i.startswith("om_")), None)
     if has_thread_attr:
         return None
     if not is_group and parent_id:
