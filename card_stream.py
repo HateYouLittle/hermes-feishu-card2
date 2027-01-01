@@ -3515,12 +3515,19 @@ class CardStreamSession:
         )
 
         interim_prefix_len = 0
+        stripped_lead = 0
         if self.segment_start_offset == 0 and self._interim_body_parts:
-            # ``raw_seg`` had interim commentary prepended for rendering; those characters are
-            # not part of ``full_text`` and must never advance ``segment_start_offset``.
-            interim_prefix_len = max(0, len(raw_seg) - len(self.full_text) - len(self._carry_prefix))
+            # ``raw_seg`` is "<interim>\n\n<full_text.strip()>". The interim characters are not part
+            # of ``full_text``; its stripped leading whitespace is. Measure from the interim parts,
+            # because ``full_text`` may have grown while this rollover awaited.
+            interim = self._compose_interim_body("", with_chips=False)
+            if raw_seg.startswith(f"{interim}\n\n"):
+                interim_prefix_len = len(interim) + 2
+            elif raw_seg == interim and raw_seg != self.full_text.strip():
+                interim_prefix_len = len(interim)
+            stripped_lead = len(self.full_text) - len(self.full_text.lstrip())
         if effective_cut > len(self._carry_prefix) + interim_prefix_len:
-            consumed_from_full = effective_cut - len(self._carry_prefix) - interim_prefix_len
+            consumed_from_full = effective_cut - len(self._carry_prefix) - interim_prefix_len + stripped_lead
         elif skip_head_write or effective_cut == 0 or interim_prefix_len:
             consumed_from_full = 0
         else:

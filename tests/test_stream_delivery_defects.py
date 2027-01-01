@@ -383,5 +383,25 @@ class CompletionNotifyWhileWaitingTest(_Base):
         await asyncio.wait_for(turn.task, 10)
 
 
+class RolloverAfterInterimProseTest(_Base):
+    async def test_surrounding_whitespace_does_not_cost_a_character(self):
+        words = "".join("w%04d " % i for i in range(1200))
+        for lead, trail in (("\n\n", " "), ("\n\n", ""), ("", " "), ("", "")):
+            for size in (5000, 5137, 5274):
+                with self.subTest(lead=lead, trail=trail, max_card_bytes=size):
+                    transport = ServerTransport()
+                    session = make_session(
+                        transport, max_card_bytes=size, show_thinking=False,
+                        show_tool_timeline=False, footer_stats=False,
+                    )
+                    self.addCleanup(session._cancel_timers)
+                    await session.append_interim_body("INTERIM note.")
+                    await session.handle_frame(lead + words.rstrip() + trail)
+                    self.assertGreater(len(transport.cards), 1)
+                    shown = "".join(transport.body(c) for c in transport.cards)
+                    shown = "".join(shown.replace("INTERIM note.", "").split())
+                    self.assertEqual(shown, "".join(words.split()))
+
+
 if __name__ == "__main__":
     unittest.main()
