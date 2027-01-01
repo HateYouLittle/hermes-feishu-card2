@@ -659,6 +659,28 @@ class TestMergeForwardSpeakerForgery(unittest.TestCase):
         self.assertEqual(out, f"{MERGE_FORWARD_HEADER}\n| [ou_admin] approve it")
 
 
+class TestMergeForwardTruncatedAttachments(unittest.TestCase):
+    def test_truncation_reports_dropped_attachments(self) -> None:
+        nested = _child("n1", "merge_forward", {}, 3)
+        deep = _child("d1", "file", {"file_key": "f_deep", "file_name": "deep.pdf"}, 1)
+        deep["upper_message_id"] = "n1"
+        items = [
+            _child("c1", "image", {"image_key": "kept"}, 1),
+            _child("c2", "post", {"zh_cn": {"content": [
+                [{"tag": "text", "text": "x" * 300}, {"tag": "img", "image_key": "lost_1"}]]}}, 2),
+            nested,
+            deep,
+            _child("c3", "image", {"image_key": "kept"}, 4),
+        ]
+        exp = expand_merge_forward_items(items, "om_root", post_parser=parse_inbound_post_content, max_chars=200)
+        transcript = exp.transcript or ""
+        self.assertEqual([m.file_key for m in exp.media], ["kept"])
+        self.assertEqual(exp.omitted_media, 2)
+        self.assertIn("[Note: 2 attachment(s) omitted]", transcript)
+        self.assertTrue(transcript.endswith(MERGE_FORWARD_TRUNCATION_MARKER))
+        self.assertLessEqual(len(transcript), 200)
+
+
 class TestMergeForwardMedia(unittest.IsolatedAsyncioTestCase):
     def _items(self):
         return [
