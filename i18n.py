@@ -506,6 +506,10 @@ MESSAGES: dict[str, dict[str, str]] = {
         "en": "You are not authorized to perform this action.",
         "zh": "您无权执行此操作。",
     },
+    "card_action_stale_toast": {
+        "en": "This card has expired. Send the bot a message, then try again.",
+        "zh": "该卡片已过期，请先给机器人发一条消息，再重新操作。",
+    },
     "card_action_unavailable_toast": {
         "en": "Gateway is not ready to process this action.",
         "zh": "网关尚未就绪，暂无法处理此操作。",

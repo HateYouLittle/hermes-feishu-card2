@@ -284,7 +284,7 @@ class CardActionRouter:
         self._resolved_slash_confirms: OrderedDict[str, float] = OrderedDict()
         self._vault_codes: OrderedDict[str, ActiveVaultCodeState] = OrderedDict()
         self._active_update_prompt: Optional[tuple[str, str]] = None  # (prompt_id, chat_id)
-        self._answered_recovered_update_prompts: OrderedDict[str, float] = OrderedDict()
+        self._answered_update_prompts: OrderedDict[str, float] = OrderedDict()
         # "<kind>:<id>" -> (handled_at, chat_id, rendered result card); replayed on duplicate clicks.
         self._handled_results: OrderedDict[str, tuple[float, str, dict[str, Any]]] = OrderedDict()
 
@@ -328,6 +328,23 @@ class CardActionRouter:
 
     def _unauthorized_toast(self) -> str:
         return t("card_action_unauthorized_toast", self._language)
+
+    def _refused_response(self, clicker_id: str, chat_id: str, refused_text: Optional[str] = None) -> Any:
+        """Response to a click that failed admission; nothing is resolved either way.
+
+        After a restart a DM ``oc_*`` chat is not known to be a DM and is checked as a group. If the
+        clicker passes as a DM user, the card is stale rather than forbidden.
+        """
+        cid = str(chat_id or "").strip()
+        if (
+            cid.startswith("oc_")
+            and not self._has_cached_chat_type(cid)
+            and self._is_actor_admitted(clicker_id, cid, chat_type="dm")
+        ):
+            return build_callback_response(
+                toast_text=t("card_action_stale_toast", self._language), toast_type="warning"
+            )
+        return build_callback_response(toast_text=refused_text or self._unauthorized_toast(), toast_type="warning")
 
     def _get_open_main_loop(self) -> Optional[asyncio.AbstractEventLoop]:
         loop: Optional[asyncio.AbstractEventLoop] = getattr(self._adapter, "_main_loop", None)
@@ -509,8 +526,15 @@ class CardActionRouter:
 
     def register_update_prompt(self, prompt_id: str, chat_id: str) -> None:
         with self._lock:
-            self._answered_recovered_update_prompts.pop(prompt_id, None)
+            self._answered_update_prompts.pop(prompt_id, None)
             self._active_update_prompt = (prompt_id, str(chat_id or "").strip())
+
+    def _remember_answered_update_prompt(self, key: str) -> None:
+        """Record an answered update prompt (call under ``self._lock``)."""
+        self._answered_update_prompts[key] = time.monotonic()
+        self._answered_update_prompts.move_to_end(key)
+        while len(self._answered_update_prompts) > 64:
+            self._answered_update_prompts.popitem(last=False)
 
     def _is_group_admin(self, clicker_id: str) -> bool:
         """Return True if ``clicker_id`` is explicitly listed in ``group_allow_admin_from``."""
@@ -701,6 +725,8 @@ class CardActionRouter:
         if refusal:
             if approval_is_list_only(session_key, request_id):
                 return build_callback_response()
+            if not admitted:
+                return self._refused_response(ctx.clicker_id, ctx.chat_id, refusal_text(refusal))
             return build_callback_response(
                 toast_text=refusal_text(refusal),
                 toast_type="warning",
@@ -718,7 +744,7 @@ class CardActionRouter:
             if not admitted:
                 if approval_is_list_only(session_key, request_id):
                     return build_callback_response()
-                return build_callback_response(toast_text=self._unauthorized_toast(), toast_type="warning")
+                return self._refused_response(ctx.clicker_id, ctx.chat_id)
             # Replay a settled result only when no live approval was resolved; a live request with
             # a reused ID must never be shadowed by an older cached card.
             replay = self._handled_result_response("approval", request_id, ctx.chat_id)
@@ -771,7 +797,7 @@ class CardActionRouter:
 
         admitted = self._is_actor_admitted(ctx.clicker_id, ctx.chat_id)
         if not admitted:
-            return build_callback_response(toast_text=self._unauthorized_toast(), toast_type="warning")
+            return self._refused_response(ctx.clicker_id, ctx.chat_id)
 
         extra = self._adapter_extra()
         refusal = clarify_refusal(
@@ -953,7 +979,7 @@ class CardActionRouter:
         picker_id = str(ctx.action_value.get("picker_id") or "").strip()
         admitted = self._is_actor_admitted(ctx.clicker_id, ctx.chat_id)
         if not admitted:
-            return build_callback_response(toast_text=self._unauthorized_toast(), toast_type="warning")
+            return self._refused_response(ctx.clicker_id, ctx.chat_id)
 
         now = time.monotonic()
         with self._lock:
@@ -1216,7 +1242,7 @@ class CardActionRouter:
 
         admitted = self._is_actor_admitted(ctx.clicker_id, ctx.chat_id)
         if not admitted:
-            return build_callback_response(toast_text=self._unauthorized_toast(), toast_type="warning")
+            return self._refused_response(ctx.clicker_id, ctx.chat_id)
 
         refusal = slash_confirm_refusal(
             session_key,
@@ -1234,9 +1260,14 @@ class CardActionRouter:
                 toast_type="warning",
             )
 
+        # A repeat click gets a toast only: any card here would overwrite the result patched in later.
+        already_handled_toast = t("slash_confirm_expired_toast", lang)
+        if already_resolved:
+            return build_callback_response(toast_text=already_handled_toast, toast_type="warning")
+
         # Require registered server-side state so cross-chat verification cannot be bypassed
         # (upstream approval.slash_confirm._pending is in-memory only anyway).
-        if not confirm_id or already_resolved or state is None or not session_key:
+        if not confirm_id or state is None or not session_key:
             return build_callback_response(
                 card_dict=build_clarify_retired_card(t("slash_confirm_expired_notice", lang), lang=lang),
                 toast_text=t("slash_confirm_expired_toast", lang),
@@ -1252,11 +1283,7 @@ class CardActionRouter:
 
         with self._lock:
             if confirm_id in self._resolved_slash_confirms:
-                return build_callback_response(
-                    card_dict=build_clarify_retired_card(t("slash_confirm_expired_notice", lang), lang=lang),
-                    toast_text=t("slash_confirm_expired_toast", lang),
-                    toast_type="warning",
-                )
+                return build_callback_response(toast_text=already_handled_toast, toast_type="warning")
             popped_state = self._slash_confirms.pop(confirm_id, None)
             self._resolved_slash_confirms[confirm_id] = time.monotonic()
             self._resolved_slash_confirms.move_to_end(confirm_id)
@@ -1362,7 +1389,7 @@ class CardActionRouter:
         prompt_id = str(ctx.action_value.get("prompt_id") or "").strip()
         admitted = self._is_actor_admitted(ctx.clicker_id, ctx.chat_id)
         if not admitted:
-            return build_callback_response(toast_text=self._unauthorized_toast(), toast_type="warning")
+            return self._refused_response(ctx.clicker_id, ctx.chat_id)
 
         now = time.monotonic()
         with self._lock:
@@ -1371,6 +1398,9 @@ class CardActionRouter:
                 self._vault_codes.pop(prompt_id, None)
                 state = None
         if state is None:
+            replay = self._handled_result_response("vault_code", prompt_id, ctx.chat_id)
+            if replay is not None:
+                return replay
             return build_callback_response(
                 card_dict=build_vault_code_resolved_card(site="", accepted=False, lang=lang),
                 toast_text=t("vault_code_expired_toast", lang),
@@ -1410,6 +1440,7 @@ class CardActionRouter:
             accepted = False
 
         card = build_vault_code_resolved_card(site=popped.site, accepted=accepted, lang=lang)
+        self._remember_handled_result("vault_code", prompt_id, ctx.chat_id, card)
         return build_callback_response(
             card_dict=card,
             toast_text=t("vault_code_submitted_toast" if accepted else "vault_code_expired_toast", lang),
@@ -1466,13 +1497,20 @@ class CardActionRouter:
             admitted = self._is_actor_admitted(ctx.clicker_id, ctx.chat_id)
 
         if not admitted:
-            return build_callback_response(toast_text=self._unauthorized_toast(), toast_type="warning")
+            return self._refused_response(ctx.clicker_id, ctx.chat_id)
 
         refusal = update_prompt_refusal(ctx.clicker_id, extra=self._adapter_extra())
         if refusal:
             return build_callback_response(toast_text=refusal_text(refusal), toast_type="warning")
 
-        recovered_key = ""
+        # Answered cards keep their result: no card in the response, and nothing is written again
+        # even after the updater consumed the first answer.
+        with self._lock:
+            answered = prompt_id in self._answered_update_prompts
+        if answered:
+            return build_callback_response(toast_text=t("update_prompt_stale_toast", lang), toast_type="warning")
+
+        answered_key = ""
         if active is not None:
             if active[0] != prompt_id:
                 return build_callback_response(
@@ -1490,6 +1528,8 @@ class CardActionRouter:
                         toast_type="warning",
                     )
                 self._active_update_prompt = None
+                answered_key = prompt_id
+                self._remember_answered_update_prompt(answered_key)
         elif not recovered_ok:
             return build_callback_response(
                 card_dict=build_clarify_retired_card(t("update_prompt_stale_toast", lang), lang=lang),
@@ -1497,9 +1537,9 @@ class CardActionRouter:
                 toast_type="warning",
             )
         else:
-            recovered_key = prompt_id or ctx.open_message_id or ctx.chat_id
+            answered_key = prompt_id or ctx.open_message_id or ctx.chat_id
             with self._lock:
-                if recovered_key in self._answered_recovered_update_prompts or (
+                if answered_key in self._answered_update_prompts or (
                     response_path is not None and response_path.exists()
                 ):
                     return build_callback_response(
@@ -1507,10 +1547,7 @@ class CardActionRouter:
                         toast_text=t("update_prompt_stale_toast", lang),
                         toast_type="warning",
                     )
-                self._answered_recovered_update_prompts[recovered_key] = time.monotonic()
-                self._answered_recovered_update_prompts.move_to_end(recovered_key)
-                while len(self._answered_recovered_update_prompts) > 64:
-                    self._answered_recovered_update_prompts.popitem(last=False)
+                self._remember_answered_update_prompt(answered_key)
 
         tmp: Optional[Path] = None
         try:
@@ -1551,13 +1588,10 @@ class CardActionRouter:
                 os.replace(tmp, response_path)
                 tmp = None
         except Exception as exc:
-            if active is not None:
-                with self._lock:
-                    if self._active_update_prompt is None:
-                        self._active_update_prompt = active
-            elif recovered_key:
-                with self._lock:
-                    self._answered_recovered_update_prompts.pop(recovered_key, None)
+            with self._lock:
+                if active is not None and self._active_update_prompt is None:
+                    self._active_update_prompt = active
+                self._answered_update_prompts.pop(answered_key, None)
             logger.warning("[feishu_card2] Failed writing .update_response: %s", exc)
             return build_callback_response(
                 toast_text=t("update_prompt_write_error_toast", lang),
@@ -1600,7 +1634,7 @@ class CardActionRouter:
 
         admitted = self._is_actor_admitted(ctx.clicker_id, chat_id)
         if not admitted:
-            return build_callback_response(toast_text=self._unauthorized_toast(), toast_type="warning")
+            return self._refused_response(ctx.clicker_id, chat_id)
 
         thread_id = (
             str(ctx.action_value.get("thread_id") or "").strip()
