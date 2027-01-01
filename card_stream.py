@@ -2443,8 +2443,9 @@ class CardStreamSession:
         if self.throttle_ms <= 0 or elapsed_ms >= self.throttle_ms:
             self._cancel_body_timer()
             ok = await self._flush_body_once()
-            # Mid-stream degrade keeps the text for finalize; False would make core re-send the answer.
-            return ok or self.state == StreamState.FALLBACK_STATIC
+            # Mid-stream degrade (or a concurrent create that failed) keeps the text for finalize;
+            # False would make core re-send the answer.
+            return ok or self.state in {StreamState.FALLBACK_STATIC, StreamState.IDLE}
 
         self._schedule_body_flush((self.throttle_ms - elapsed_ms) / 1000.0)
         return True
@@ -3066,6 +3067,15 @@ class CardStreamSession:
                 self._stop_bar_present = False
 
     async def _create_initial_card(self, *, title: Optional[str] = None) -> bool:
+        try:
+            return await self._open_card(title=title)
+        finally:
+            # A failed create must not leave the session in CREATING: later frames would then
+            # report failure and make core re-send a half answer. IDLE lets them retry.
+            if self.state == StreamState.CREATING and not self._interrupted:
+                self.state = StreamState.IDLE
+
+    async def _open_card(self, *, title: Optional[str] = None) -> bool:
         if self._interrupted:
             self.state = StreamState.CLOSED
             return False

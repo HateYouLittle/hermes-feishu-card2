@@ -9,7 +9,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from _env_isolation import clear_hermes_session_env  # noqa: E402
-from _stream_harness import PATCH_ELEMENT, PUT_CONTENT, Turn, make_adapter  # noqa: E402
+from _stream_harness import CREATE, PATCH_ELEMENT, PUT_CONTENT, Turn, make_adapter, make_session  # noqa: E402
 
 
 def _lines(count: int) -> str:
@@ -118,6 +118,37 @@ class FinalWriteFailureTest(_Base):
     async def test_stream_timeout_rollover_does_not_drop_the_new_tail(self):
         transport = await self._run(preamble=True, chips=False, code=200850)
         self.assertIn("ANSWER-P2", "\n".join(transport.visible()))
+
+
+class CardCreateFailureTest(_Base):
+    """One failed card.create must not leave the session stuck in CREATING."""
+
+    async def test_failed_commentary_card_does_not_produce_a_partial_message(self):
+        adapter, transport = await make_adapter(self)
+        transport.fail[CREATE] = [99991400]
+        turn = Turn(adapter)
+        await turn.settle()
+        turn.consumer.on_commentary("Let me check the logs.")
+        await turn.settle(0.3)
+        turn.consumer.on_delta("ANSWER part one. ")
+        await turn.settle(0.3)
+        turn.consumer.on_delta("ANSWER part two.")
+        await turn.settle(0.3)
+        await turn.finish("ANSWER part one. ANSWER part two.")
+        shown = [text for text in transport.visible() if "ANSWER" in text]
+        self.assertEqual(shown, ["ANSWER part one. ANSWER part two."], transport.visible())
+        self.assertEqual("\n".join(transport.visible()).count("Let me check the logs."), 1)
+
+    async def test_frame_waiting_on_a_failing_create_is_not_reported_as_failed(self):
+        adapter, transport = await make_adapter(self)
+        transport.fail[CREATE] = [99991400]
+        transport.delay[CREATE] = 0.2
+        session = make_session(transport)
+        self.addCleanup(session._cancel_timers)
+        interim = asyncio.create_task(session.append_interim_body("Checking."))
+        await asyncio.sleep(0.05)
+        self.assertTrue(await session.handle_frame("ANSWER part one."))
+        self.assertFalse(await interim)
 
 
 if __name__ == "__main__":
