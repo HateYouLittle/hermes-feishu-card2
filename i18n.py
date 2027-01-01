@@ -304,6 +304,10 @@ MESSAGES: dict[str, dict[str, str]] = {
         "en": "*Showing first {shown} of {total} options — add anything else in the note box.*",
         "zh": "*共 {total} 项，当前展示前 {shown} 项，其余可在补充说明中填写。*",
     },
+    "clarify_single_truncated_note": {
+        "en": "*Showing first {shown} of {total} options — type any other one below.*",
+        "zh": "*共 {total} 项，当前展示前 {shown} 项，其余可在下方输入。*",
+    },
     "clarify_custom_button": {
         "en": "Other (Custom Reply)",
         "zh": "其他（自定义回复）",

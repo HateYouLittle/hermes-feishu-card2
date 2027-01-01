@@ -164,5 +164,16 @@ class ClarifyInlineCustomInputTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(cbs[0]["value"]["mode"], "single_custom_form")
 
 
+class SingleChoiceTruncationNoticeTest(unittest.TestCase):
+    def test_more_than_twelve_choices_are_announced(self):
+        def markdown(count, lang):
+            card = build_clarify_card("clr_many", "Pick", [f"opt {i}" for i in range(count)], lang=lang)
+            return "\n".join(el["content"] for el in card["body"]["elements"] if el.get("tag") == "markdown")
+
+        self.assertIn("Showing first 12 of 15 options", markdown(15, "en"))
+        self.assertIn("共 15 项，当前展示前 12 项", markdown(15, "zh"))
+        self.assertNotIn("12", markdown(12, "en"))
+
+
 if __name__ == "__main__":
     unittest.main()
