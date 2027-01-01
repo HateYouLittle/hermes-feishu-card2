@@ -670,6 +670,10 @@ MESSAGES: dict[str, dict[str, str]] = {
         "en": "Stopping generation...",
         "zh": "正在停止生成…",
     },
+    "stream_stop_unavailable_toast": {
+        "en": "Could not tell which task this card belongs to. Nothing was stopped.",
+        "zh": "无法确定这张卡片对应的任务，未停止任何任务。",
+    },
     "stream_stop_already_done_toast": {
         "en": "This reply has already finished.",
         "zh": "该回复已生成完毕",

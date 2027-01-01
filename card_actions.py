@@ -362,7 +362,9 @@ class CardActionRouter:
         user_id: Optional[str],
         thread_id: Optional[str],
         message_id: str,
+        user_id_alt: Optional[str] = None,
     ) -> Any:
+        alt = {"user_id_alt": user_id_alt} if user_id_alt else {}
         build_source_fn = getattr(self._adapter, "build_source", None)
         if callable(build_source_fn):
             return build_source_fn(
@@ -371,6 +373,7 @@ class CardActionRouter:
                 user_id=user_id,
                 thread_id=thread_id,
                 message_id=message_id,
+                **alt,
             )
         return SessionSource(
             platform=self._adapter.platform,
@@ -378,6 +381,7 @@ class CardActionRouter:
             chat_type=chat_type,
             user_id=user_id,
             thread_id=thread_id,
+            **alt,
         )
 
     def _has_cached_chat_type(self, chat_id: str) -> bool:
@@ -1573,6 +1577,17 @@ class CardActionRouter:
             toast_type="success",
         )
 
+    def _stop_reaches_card_session(self, source: Any, session: Any) -> bool:
+        """Whether a ``/stop`` from ``source`` lands on the session that owns the clicked card.
+
+        A ``/stop`` keyed on a session with no running turn makes the host stop every run in the
+        chat, so a key that differs from the card's own is not dispatched. Cards or hosts that do
+        not expose a key are not checked.
+        """
+        owner_key = str(getattr(session, "_owner_session_key", "") or "")
+        key_for = getattr(self._adapter, "_source_session_key", None)
+        return not owner_key or not callable(key_for) or key_for(source) == owner_key
+
     def _handle_stream_stop(self, ctx: CardCallbackContext) -> Any:
         lang = self._language
         expected_chat_id = str(ctx.action_value.get("chat_id") or "").strip()
@@ -1624,13 +1639,21 @@ class CardActionRouter:
             return build_callback_response(toast_text=self._unauthorized_toast(), toast_type="warning")
 
         stop_msg_id = f"card_stop_{uuid.uuid4().hex[:12]}"
+        # The clicker stays ``user_id`` so the host authorizes the person who clicked; the card's
+        # initiator goes in ``user_id_alt``, which the host prefers when it derives the session key.
         source = self._build_event_source(
             chat_id=chat_id,
             chat_type=resolved_chat_type,
             user_id=ctx.clicker_id or None,
+            user_id_alt=initiator_id if initiator_id != ctx.clicker_id else None,
             thread_id=thread_id,
             message_id=stop_msg_id,
         )
+        if not self._stop_reaches_card_session(source, active_session):
+            return build_callback_response(
+                toast_text=t("stream_stop_unavailable_toast", lang),
+                toast_type="warning",
+            )
         stop_evt = MessageEvent(
             text="/stop",
             source=source,
@@ -1648,16 +1671,6 @@ class CardActionRouter:
                     await handle_fn(stop_evt)
             except Exception as exc:
                 logger.warning("[feishu_card2] Stream stop /stop dispatch failed: %s", exc)
-            if stream_mgr is not None:
-                try:
-                    await stream_mgr.interrupt_for_chat(
-                        chat_id,
-                        thread_id=thread_id,
-                        reason=t("stream_interrupted", lang),
-                        expected_card_message_id=ctx.open_message_id or None,
-                    )
-                except Exception as exc:
-                    logger.debug("[feishu_card2] Stream stop fallback interrupt failed: %s", exc)
 
         if not self._schedule_on_main_loop(_trigger_stop):
             self._adapter._last_stop_event = stop_evt

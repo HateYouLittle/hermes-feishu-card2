@@ -205,6 +205,10 @@ class TestP1ErrorClassificationAndSecurity(unittest.IsolatedAsyncioTestCase):
         adapter.remember_chat_type("oc_grp", "group")
         adapter.remember_message_sender("om_alice_msg", "ou_alice")
 
+        async def _host_stop(evt):  # the host closes the card of an accepted /stop through this hook
+            await adapter.interrupt_session_activity("", evt.source.chat_id)
+
+        adapter.handle_message = AsyncMock(side_effect=_host_stop)
         await adapter.send_stream_frame("Working...", finalize=False, chat_id="oc_grp", reply_to="om_alice_msg")
         sess = adapter._stream_manager._sessions[("oc_grp", "")]
         self.assertEqual(sess.state, StreamState.STREAMING)

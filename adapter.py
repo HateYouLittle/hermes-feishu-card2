@@ -1627,15 +1627,14 @@ class FeishuCard2Adapter(BasePlatformAdapter):
                 return SendResult(success=True, message_id=virtual_id)
         if (
             not isinstance(explicit_card, str)
+            # Command replies ("⛔ /stop is admin-only…") are notify sends the user must see.
+            and not meta.get("notify")
             and self._stream_manager.has_active_session(chat_id, thread_id=thread_id)
             and _is_progress_overlay_block(
                 content or "",
-                allow_bare_code_blocks=(
-                    not meta.get("notify")
-                    and self._stream_manager.has_active_terminal_session(
-                        chat_id,
-                        thread_id=thread_id,
-                    )
+                allow_bare_code_blocks=self._stream_manager.has_active_terminal_session(
+                    chat_id,
+                    thread_id=thread_id,
                 ),
             )
         ):

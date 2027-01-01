@@ -132,6 +132,11 @@ class TestStreamingStopButton(unittest.IsolatedAsyncioTestCase):
         adapter, calls = _make_adapter(show_stop_button=True)
         adapter._main_loop = asyncio.get_running_loop()
 
+        async def _host_stop(evt):  # the host closes the card of an accepted /stop through this hook
+            await adapter.interrupt_session_activity("", evt.source.chat_id)
+
+        adapter.handle_message.side_effect = _host_stop
+
         self.assertTrue(await adapter.send_stream_frame("Long running output", finalize=False, chat_id="oc_dm"))
         sess = adapter._stream_manager._sessions[("oc_dm", "")]
         self.assertEqual(sess.state, StreamState.STREAMING)
