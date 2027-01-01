@@ -129,6 +129,15 @@ _SEND_UUID_REUSE_WINDOW_S = 180.0
 _SEND_UUID_CACHE_MAX = 512
 # How many other known in-topic messages to try when a reply anchor was recalled.
 _MAX_ANCHOR_FALLBACKS = 3
+# How long a message waits for earlier ones of its conversation (attachments still downloading) before it is
+# handed to the host anyway, so a stuck download can never wedge a chat.
+_INBOUND_ORDER_WAIT_S = 60.0
+# Plain-word answers core accepts to a blocking approval (its English and Chinese lists). Only used to let
+# them skip the inbound queue, so a false positive merely delivers a short message early.
+_BARE_APPROVAL_REPLIES = frozenset(
+    "approve|yes|ok|okay|confirm|y|deny|no|reject|cancel|n|always|approve always|always approve|session|"
+    "approve session|session approve|批准|是|好|确认|同意|可以|拒绝|否|不|取消|不行|👍|👎".split("|")
+)
 # How long the unsent tail of a partly delivered split reply is kept for a resume. Core retries inline within
 # seconds and its delivery ledger within minutes; the cap bounds memory held by replies nobody asks for again.
 _PARTIAL_DELIVERY_TTL_S = 3600.0
@@ -2591,7 +2600,49 @@ class FeishuCard2Adapter(BasePlatformAdapter):
             logger.debug("[feishu_card2] pending clarify lookup failed: %s", exc)
             return False
 
+    @staticmethod
+    def _inbound_lane_key(data: Any) -> tuple[str, str, str]:
+        """``(chat, topic, sender)`` from the raw event alone: no REST, usable before any gate."""
+        event_obj = getattr(data, "event", None)
+        message = getattr(event_obj, "message", None)
+        chat_id = str(getattr(message, "chat_id", "") or "")
+        # The native thread id is shared by a topic's root post and its replies.
+        topic = str(getattr(message, "thread_id", "") or "")
+        sender = ""
+        if not topic and str(getattr(message, "chat_type", "") or "").lower() not in {"p2p", "dm"}:
+            sender_id = getattr(getattr(event_obj, "sender", None), "sender_id", None)
+            sender = str(getattr(sender_id, "open_id", "") or "")
+        return chat_id, topic, sender
+
+    def _bypasses_inbound_order(self, event: MessageEvent, *, chat_type: str, sender_open_id: str) -> bool:
+        """Commands and answers to a blocked turn must not queue behind a download."""
+        text = (event.text or "").strip().lower()
+        if text.startswith("/") or text.rstrip(".!。！") in _BARE_APPROVAL_REPLIES:
+            return True
+        source = event.source
+        return self._is_pending_clarify_reply(
+            chat_id=source.chat_id, chat_type=chat_type, sender_open_id=sender_open_id, thread_id=source.thread_id
+        )
+
     async def _on_ws_message(self, data: Any) -> None:
+        # Claim the place in line before the first await: tasks start in arrival order.
+        lanes = getattr(self, "_inbound_lanes", None)
+        if lanes is None:
+            lanes = self._inbound_lanes = {}
+        key = self._inbound_lane_key(data)
+        lane = lanes.setdefault(key, [])
+        earlier = list(lane)
+        turn = asyncio.get_running_loop().create_future()
+        lane.append(turn)
+        try:
+            await self._process_ws_message(data, earlier)
+        finally:
+            turn.set_result(None)
+            lane.remove(turn)
+            if not lane:
+                lanes.pop(key, None)
+
+    async def _process_ws_message(self, data: Any, earlier: list[asyncio.Future]) -> None:
         event_obj = getattr(data, "event", None)
         if event_obj is None:
             return
@@ -2797,6 +2848,14 @@ class FeishuCard2Adapter(BasePlatformAdapter):
             reply_to_author_id=reply_to_author_id,
             reply_to_is_own_message=reply_to_is_own_message,
         )
+        if earlier and not self._bypasses_inbound_order(evt, chat_type=chat_type, sender_open_id=sender_open_id):
+            _done, stuck = await asyncio.wait(earlier, timeout=_INBOUND_ORDER_WAIT_S)
+            if stuck:
+                logger.warning(
+                    "[feishu_card2] Earlier message still processing after %.0fs; delivering msg=%s out of order",
+                    _INBOUND_ORDER_WAIT_S,
+                    message_id,
+                )
         await self.handle_message(evt)
 
     async def _fetch_quoted_message_context(
