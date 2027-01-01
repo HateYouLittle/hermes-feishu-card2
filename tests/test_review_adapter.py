@@ -369,6 +369,38 @@ class ForumClarifyMentionExemptTest(_EnvCase):
         await a._on_ws_message(stranger)
         a.handle_message.assert_awaited_once()
 
+    async def _chatter(self, a, mid, root_id=None, native=None):
+        a.handle_message.reset_mock()
+        msg = _ws(sender="ou_alice", chat_id="oc_T", mid=mid, text="lunch anyone?")
+        msg.event.message.root_id = msg.event.message.parent_id = root_id
+        msg.event.message.thread_id = native
+        await a._on_ws_message(msg)
+        return a.handle_message.await_count == 1
+
+    async def test_clarify_in_one_topic_does_not_exempt_chatter_elsewhere(self):
+        from approval import clarify_gateway as cg
+
+        os.environ["FEISHU_CARD2_GROUP_ALLOWED_CHATS"] = "oc_T"
+        a = _adapter()
+        self._register_clarify(a, "clr_topic_a", "oc_T", "om_rootA")
+        cg.mark_awaiting_text("clr_topic_a")
+        self.assertFalse(await self._chatter(a, "om_t1", root_id="om_rootB", native="omt_B"), "other topic")
+        self.assertFalse(await self._chatter(a, "om_t2", native="omt_C"), "new topic's first post")
+        self.assertFalse(await self._chatter(a, "om_t3", root_id="om_rootB"), "reply without a native id")
+        self.assertFalse(await self._chatter(a, "om_t4"), "main chat")
+        self.assertTrue(await self._chatter(a, "om_t5", root_id="om_rootA", native="omt_A"), "same topic")
+
+    async def test_main_chat_clarify_does_not_exempt_chatter_in_a_topic(self):
+        from approval import clarify_gateway as cg
+
+        os.environ["FEISHU_CARD2_GROUP_ALLOWED_CHATS"] = "oc_T"
+        a = _adapter()
+        self._register_clarify(a, "clr_main", "oc_T", None)
+        cg.mark_awaiting_text("clr_main")
+        self.assertFalse(await self._chatter(a, "om_m1", root_id="om_rootB", native="omt_B"))
+        self.assertTrue(await self._chatter(a, "om_m2"))
+        self.assertTrue(await self._chatter(a, "om_m3", root_id="om_card"), "plain quote-reply")
+
     async def test_clarify_in_other_chat_does_not_exempt_sender_here(self):
         from approval import clarify_gateway as cg
 

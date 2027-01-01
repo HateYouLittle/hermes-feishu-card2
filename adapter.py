@@ -2548,15 +2548,22 @@ class FeishuCard2Adapter(BasePlatformAdapter):
         return False
 
     def _is_pending_clarify_reply(
-        self, *, chat_id: str, chat_type: str, sender_open_id: str, thread_id: Optional[str]
+        self,
+        *,
+        chat_id: str,
+        chat_type: str,
+        sender_open_id: str,
+        thread_id: Optional[str],
+        root_id: Optional[str] = None,
     ) -> bool:
-        """True when ``sender`` is the requester of an active clarify in ``chat_id``.
+        """True when ``sender`` is the requester of an active clarify in this chat and topic.
 
         Matches plugin-tracked clarify cards by ``(chat_id, requester_id)`` via public
-        ``get_pending(clarify_id)`` instead of deriving a ``session_key`` here: the mention gate
-        runs before forum thread canonicalization, so pre-auth ``thread_id`` is unreliable.
+        ``get_pending(clarify_id)``. The mention gate runs before forum thread canonicalization,
+        so instead of deriving a ``session_key`` here, the topic's ``om_`` id is read off the
+        pending entry's key and compared with ``thread_id`` or ``root_id``.
         """
-        del chat_type, thread_id  # intentionally unused: chat_id + requester_id identify the clarify
+        del chat_type
         cid_chat = str(chat_id or "").strip()
         sender = str(sender_open_id or "").strip()
         if not cid_chat or not sender:
@@ -2593,7 +2600,10 @@ class FeishuCard2Adapter(BasePlatformAdapter):
                     if isinstance(authority, dict)
                     else ""
                 )
-                if requester and requester == sender:
+                key_parts = str(getattr(pending, "session_key", "") or "").split(":")
+                topic = next((part for part in key_parts if part.startswith("om_")), None)
+                in_topic = topic in (thread_id, root_id) if topic else thread_id is None
+                if requester and requester == sender and in_topic:
                     return True
             if stale_ids:
                 with lock_ctx:
@@ -2709,7 +2719,11 @@ class FeishuCard2Adapter(BasePlatformAdapter):
             if not self._bot_open_id and mentions:
                 await self._ensure_bot_identity()
             if not self._bot_mentioned(mentions) and not self._is_pending_clarify_reply(
-                chat_id=chat_id, chat_type=chat_type, sender_open_id=sender_open_id, thread_id=thread_id
+                chat_id=chat_id,
+                chat_type=chat_type,
+                sender_open_id=sender_open_id,
+                thread_id=thread_id,
+                root_id=str(getattr(message, "root_id", "") or "").strip() or None,
             ):
                 return
         if is_group and not self._allow_all_group_admitted(sender_open_id, chat_id):
