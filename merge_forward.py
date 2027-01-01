@@ -24,6 +24,8 @@ INTERACTIVE_CARD_UNAVAILABLE_TEXT = "[interactive card (content unavailable)]"
 
 _MENTION_PLACEHOLDER_RE = re.compile(r"@_user_\d+[ \t]*")
 _CARD_MAX_DEPTH = 6
+# A transcript line opening with "[" (even after invisible characters) reads as a new speaker.
+_SPEAKER_LOOKALIKE_RE = re.compile(r"[\s\u200b-\u200f\u202a-\u202e\u2060-\u2069\ufeff]*\[")
 
 
 @dataclass(frozen=True)
@@ -85,6 +87,17 @@ def _resolve_sender_label(item: Any) -> str:
             if val:
                 return val
     return ""
+
+
+def _transcript_entry(sender: str, body: str) -> str:
+    """``[sender] body``, where no line of the untrusted body can pass for another speaker."""
+    sender = " ".join(sender.split())
+    lines = body.splitlines()
+    for idx in range(1 if sender else 0, len(lines)):
+        if _SPEAKER_LOOKALIKE_RE.match(lines[idx]):
+            lines[idx] = f"| {lines[idx]}"
+    body = "\n".join(lines)
+    return f"[{sender}] {body}" if sender else body
 
 
 def _build_mention_replacements(mentions: Any) -> dict[str, str]:
@@ -1067,7 +1080,9 @@ def expand_merge_forward_items(
                 and depth < max_depth
             ):
                 visited.add(child_id)
-                header_entry = f"[{sender}] [Nested forwarded chat]" if sender else "[Nested forwarded chat]"
+                header_entry = (
+                    _transcript_entry(sender, "[Nested forwarded chat]") if sender else "[Nested forwarded chat]"
+                )
                 if not _append_entry(header_entry, depth):
                     return
                 _walk(child_id, depth + 1)
@@ -1076,7 +1091,7 @@ def expand_merge_forward_items(
             body_text = _extract_child_text(item, post_parser=post_parser, lang=lang)
             if not body_text:
                 continue
-            entry = f"[{sender}] {body_text}" if sender else body_text
+            entry = _transcript_entry(sender, body_text)
             if not _append_entry(entry, depth):
                 return
             if max_media > 0:
