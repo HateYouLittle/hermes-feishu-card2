@@ -102,6 +102,9 @@ _MAX_ROLLOVER_DEPTH = 12
 _SESSION_IDLE_TTL_S = 30 * 60.0
 # Background retries for a failed streaming_mode=False (the card would stay on "generating").
 _SETTINGS_CLOSE_RETRY_DELAYS_S = (2.0, 5.0, 15.0, 30.0)
+# Pause after a failed panel write (doubling up to the cap) instead of retrying on every delta.
+_PANEL_FAILURE_COOLDOWN_S = 2.0
+_PANEL_FAILURE_COOLDOWN_MAX_S = 10.0
 
 _PRIMARY_ARG_KEYS = (
     "command",
@@ -1106,6 +1109,11 @@ def _is_active_state_session(session: Any) -> bool:
 
 class CardStreamSession:
     """Manages one logical streaming reply (spanning 1+ CardKit cards on rollover)."""
+
+    # Panel write backoff state.
+    _panel_retry_at: float = 0.0
+    _panel_failure_streak: int = 0
+    _cardkit_failures: int = 0
 
     def __init__(
         self,
@@ -3881,10 +3889,22 @@ class CardStreamSession:
     async def _flush_panel_locked(self) -> None:
         if self.state in {StreamState.CLOSED, StreamState.FALLBACK_STATIC} or not self._panels_enabled:
             return
+        cooldown_s = self._panel_retry_at - time.monotonic()
+        if cooldown_s > 0:
+            self._schedule_panel_flush(cooldown_s)
+            return
+        failures_before = self._cardkit_failures
         if self.panel_streaming_mode == "compact":
             await self._flush_compact_panel_locked()
+        else:
+            await self._flush_fixed_window_panel_locked()
+        if self._cardkit_failures == failures_before:
+            self._panel_failure_streak = 0
             return
-        await self._flush_fixed_window_panel_locked()
+        delay_s = min(_PANEL_FAILURE_COOLDOWN_S * (2**self._panel_failure_streak), _PANEL_FAILURE_COOLDOWN_MAX_S)
+        self._panel_failure_streak = min(self._panel_failure_streak + 1, 8)
+        self._panel_retry_at = time.monotonic() + delay_s
+        self._schedule_panel_flush(delay_s)
 
     async def _flush_compact_panel_locked(self) -> None:
         if not self._has_live_panel_activity():
@@ -4435,6 +4455,7 @@ class CardStreamSession:
                     )
                     await asyncio.sleep(delay_s)
                     continue
+                self._cardkit_failures += 1
                 return FeishuApiResult(ok=False, code=-1, msg=str(exc) or type(exc).__name__)
             if not getattr(res, "ok", False):
                 code = getattr(res, "code", None)
@@ -4473,6 +4494,8 @@ class CardStreamSession:
                     )
                     await asyncio.sleep(delay_s)
                     continue
+                if method != "DELETE":  # housekeeping deletes retry on the next flush
+                    self._cardkit_failures += 1
             return res
 
     async def _patch_element_content_with_retry(self, element_id: str, content: str) -> str:

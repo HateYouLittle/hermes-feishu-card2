@@ -421,5 +421,32 @@ class CloseStreamingModeRetryTest(_Base):
         self.assertEqual(sequences, sorted(sequences))
 
 
+class PanelWriteFailureCooldownTest(_Base):
+    async def test_failing_panel_writes_are_not_retried_on_every_delta(self):
+        for code in (99991400, 300305):
+            with self.subTest(code=code):
+                transport = ServerTransport()
+                session = make_session(transport, thinking_throttle_ms=500)
+                self.addCleanup(session._cancel_timers)
+                await session.handle_frame("x")
+                transport.fail[POST_ELEMENTS] = code
+                for _ in range(20):
+                    await session.append_thinking_delta("d ")
+                posts = [kind for kind, _eid in transport.calls if kind == POST_ELEMENTS]
+                self.assertLessEqual(len(posts), 3)  # one attempt plus its inline retries
+
+    async def test_panel_recovers_after_the_cooldown(self):
+        transport = ServerTransport()
+        session = make_session(transport)
+        self.addCleanup(session._cancel_timers)
+        await session.handle_frame("x")
+        transport.fail[POST_ELEMENTS] = [300305]
+        with patch.object(card_stream, "_PANEL_FAILURE_COOLDOWN_S", 0.1, create=True):
+            await session.append_thinking_delta("first ")
+            await session.append_thinking_delta("second")
+            await asyncio.sleep(0.4)
+        self.assertIn("thinking_panel", transport.cards["c1"]["els"])
+
+
 if __name__ == "__main__":
     unittest.main()
