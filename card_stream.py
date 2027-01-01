@@ -1272,6 +1272,11 @@ class CardStreamSession:
         self._part_index: int = 1
         self.awaiting_approval_resume: bool = False
         self._approval_notice_active: bool = False
+        # Open approval/clarify prompts (hook driven; stream frames never clear them) and whether
+        # the card closed while one was open, leaving the completion notice still owed.
+        self._approval_prompt_open: bool = False
+        self._clarify_in_flight: bool = False
+        self._completion_notify_deferred: bool = False
 
     def _next_sequence(self) -> int:
         self._sequence += 1
@@ -2728,6 +2733,8 @@ class CardStreamSession:
     ) -> None:
         if self.state in {StreamState.CLOSED, StreamState.FALLBACK_STATIC}:
             return
+        if tool_name == "clarify":
+            self._clarify_in_flight = True
         # Terminal-session tracking drives overlay stripping even when tool recording is off.
         if str(tool_name or "").strip() == "terminal":
             self._seen_terminal_tool = True
@@ -2764,6 +2771,8 @@ class CardStreamSession:
         error: Any = None,
         tool_call_id: str = "",
     ) -> None:
+        if tool_name == "clarify":
+            self._clarify_in_flight = False
         if not self._should_record_tools() or self.state in {StreamState.CLOSED, StreamState.FALLBACK_STATIC}:
             return
         self._touch_activity()
@@ -3011,6 +3020,7 @@ class CardStreamSession:
         await self.set_status_notice(t("hook_compaction_notice", self.language))
 
     async def mark_approval_waiting(self) -> None:
+        self._approval_prompt_open = True
         if self.state in {StreamState.CLOSED, StreamState.FALLBACK_STATIC}:
             return
         self.awaiting_approval_resume = True
@@ -3019,6 +3029,7 @@ class CardStreamSession:
             await self.set_status_notice(t("hook_approval_waiting", self.language))
 
     async def clear_approval_waiting(self) -> None:
+        self._approval_prompt_open = False
         self.awaiting_approval_resume = False
         if self._approval_notice_active:
             self._approval_notice_active = False
@@ -3580,6 +3591,8 @@ class CardStreamSession:
             )
 
     async def _finalize_stream_inner(self) -> bool:
+        # Core closes the stream before it shows an approval/clarify prompt: not a completion.
+        waiting = self._approval_prompt_open or self._clarify_in_flight
         async with self._card_lock:
             if self.state == StreamState.CLOSED:
                 return True
@@ -3618,7 +3631,10 @@ class CardStreamSession:
             await self._clear_hidden_notice_and_finalize_footer_locked(compute_stats=self.footer_stats)
             self.state = StreamState.CLOSED
             self._cancel_timers()
-            self._schedule_completion_notify()
+            if waiting:
+                self._completion_notify_deferred = True
+            else:
+                self._schedule_completion_notify()
             return True
 
     def _schedule_completion_notify(self) -> None:
@@ -4709,6 +4725,33 @@ class CardStreamManager:
         # Recently finalized stream cards (runtime footer attachment after finalize):
         # ``(chat_id, thread_id) -> (session, monotonic finalize time)``.
         self._recent_final_cards: OrderedDict[tuple[str, str], tuple[CardStreamSession, float]] = OrderedDict()
+        # Cards closed at a prompt boundary that still owe their completion notice.
+        self._deferred_notify: OrderedDict[tuple[str, str], CardStreamSession] = OrderedDict()
+
+    def _track_deferred_notify(self, key: tuple[str, str], session: CardStreamSession) -> None:
+        if getattr(session, "_completion_notify_deferred", False):
+            self._deferred_notify[key] = session
+            while len(self._deferred_notify) > _MAX_RECENT_FINAL_CARDS:
+                self._deferred_notify.popitem(last=False)
+            return
+        owed = self._deferred_notify.get(key)
+        # A later card of the same session finished the turn and sends its own notice.
+        if owed is not None and getattr(session, "card_id", None) and not _owned_by_other(
+            owed, _owner_session_key(session)
+        ):
+            self._deferred_notify.pop(key, None)
+
+    def notify_after_final_send(
+        self, chat_id: str, *, thread_id: Optional[str] = None, reply_to: Optional[str] = None
+    ) -> None:
+        """Send the completion notice owed by a turn whose answer went out through ``send()``."""
+        key = self._key(chat_id, thread_id)
+        session = self._deferred_notify.get(key)
+        caller_key = _current_session_key()
+        if session is None or not _final_send_belongs_to(session, reply_to, caller_key):
+            return
+        self._deferred_notify.pop(key, None)
+        session._schedule_completion_notify()
 
     def _key(self, chat_id: str, thread_id: Optional[str]) -> tuple[str, str]:
         return (chat_id, thread_id or "")
@@ -5122,6 +5165,14 @@ class CardStreamManager:
                 ),
             )
             session._owner_session_key = _current_session_key()
+            owed = self._deferred_notify.get(key)
+            if (
+                owed is not None
+                and turn_id
+                and getattr(owed, "_owner_turn_id", None) != turn_id
+                and not _owned_by_other(owed, session._owner_session_key)
+            ):
+                self._deferred_notify.pop(key, None)
             occupied = self._sessions.get(key)
             if (
                 occupied is None
@@ -5231,6 +5282,7 @@ class CardStreamManager:
                             turn_map.pop(tid, None)
                 self._registry.unregister_stream(session)
                 self._record_recent_final_card(session)
+                self._track_deferred_notify(key, session)
         return ok
 
     def get_active_session_for_stop(
@@ -5293,6 +5345,10 @@ class CardStreamManager:
                     await sess.interrupt(reason=reason)
                 finally:
                     self._registry.unregister_stream(sess)
+
+        owed = self._deferred_notify.get(key)
+        if owed is not None and _eligible(owed) and not expected_mid:
+            self._deferred_notify.pop(key, None)
 
         def _pop_recent_final_if_eligible() -> None:
             entry = self._recent_final_cards.get(key)
@@ -5385,6 +5441,7 @@ class CardStreamManager:
             await session.flush_panel_now()
         if session is None or session.state != StreamState.STREAMING or not session.card_id:
             return None
+        session._approval_prompt_open = False  # a final send means nothing is waiting
         session.awaiting_approval_resume = False
         session._clear_approval_notice_if_active()
         try:
@@ -5411,6 +5468,7 @@ class CardStreamManager:
                 thread_id or "",
             )
             self._record_recent_final_card(session)
+            self._track_deferred_notify(key, session)
             return session.card_message_id or "__adopted__"
         return None
 

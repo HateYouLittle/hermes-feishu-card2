@@ -176,6 +176,7 @@ class _SplitDelivery:
     # The failed part certainly never arrived, so an immediate re-send cannot duplicate it.
     certain: bool = False
     expires_at: float = 0.0
+    notify: bool = False  # final answer: owes the completion notice once every part is out
 
 
 def _certainly_undelivered(code: int = 0, exc: Optional[BaseException] = None) -> bool:
@@ -1755,7 +1756,9 @@ class FeishuCard2Adapter(BasePlatformAdapter):
                 width_mode=getattr(self.behavior_settings, "card_width_mode", "fill"),
             )
             parts.append(_OutboundPart(json.dumps(card, ensure_ascii=False), chunk))
-        return await self._deliver_parts(_SplitDelivery(chat_id, original_content, parts, reply_to, thread_id))
+        delivery = _SplitDelivery(chat_id, original_content, parts, reply_to, thread_id)
+        delivery.notify = bool(meta.get("notify"))
+        return await self._deliver_parts(delivery)
 
     async def _deliver_parts(
         self, delivery: _SplitDelivery, *, retry_delays: tuple[float, ...] | None = None
@@ -1793,6 +1796,10 @@ class FeishuCard2Adapter(BasePlatformAdapter):
             delivery.parts.pop(0)
             last_raw = res.raw_response
 
+        if delivery.notify:
+            self._stream_manager.notify_after_final_send(
+                delivery.chat_id, thread_id=delivery.thread_id, reply_to=delivery.reply_to
+            )
         return _make_send_result(
             success=True,
             message_id=delivery.sent_ids[-1] if delivery.sent_ids else "",

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import os
 import re
 import sys
 import unittest
@@ -9,6 +10,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from _env_isolation import clear_hermes_session_env  # noqa: E402
+from agent.i18n import t as host_t  # noqa: E402
 from _stream_harness import (  # noqa: E402
     CREATE,
     PATCH_ELEMENT,
@@ -19,6 +21,7 @@ from _stream_harness import (  # noqa: E402
     make_adapter,
     make_session,
 )
+from hermes_feishu_card2.turn_registry import dispatch_lifecycle_hook  # noqa: E402
 
 
 def _lines(count: int) -> str:
@@ -296,6 +299,88 @@ class InlineChipFenceTest(_Base):
         last = transport.body(f"c{len(transport.cards)}")
         self.assertIn("<text_tag", last)
         self._assert_clean(transport)
+
+
+class CompletionNotifyWhileWaitingTest(_Base):
+    """``completion_notify`` must not say "done" while a prompt still waits for the user."""
+
+    KEY = "sk-notify"
+
+    def setUp(self) -> None:
+        super().setUp()
+        os.environ["HERMES_SESSION_PLATFORM"] = "feishu_card2"
+        os.environ["HERMES_SESSION_KEY"] = self.KEY
+
+    async def _turn(self, preamble: str | None, **settings):
+        adapter, transport = await make_adapter(self, completion_notify=True, **settings)
+        turn = Turn(adapter)
+        await turn.settle()
+        if preamble:
+            turn.consumer.on_delta(preamble)
+            await turn.settle(0.3)
+        return adapter, transport, turn
+
+    def _hook(self, name: str, **kwargs):
+        dispatch_lifecycle_hook(name, {"session_key": self.KEY, **kwargs})
+
+    async def _boundary(self, turn, kind: str):
+        """Host order: the hook fires, the native stream is closed, then the prompt is sent."""
+        if kind == "clarify":
+            self._hook("pre_tool_call", tool_name="clarify", args={})
+            future, _ = turn.consumer.close_for_approval_prompt(
+                host_t("gateway.clarify.native_stream_placeholder"), reason="Clarify", reopen=True
+            )
+        else:
+            self._hook("pre_approval_request")
+            future, _ = turn.consumer.close_for_approval_prompt(None, reason="Approval")
+        await future
+        await turn.settle(0.2)
+
+    def _answer(self, kind: str):
+        if kind == "clarify":
+            self._hook("post_tool_call", tool_name="clarify", result="a")
+        else:
+            self._hook("post_approval_response", choice="once")
+
+    @staticmethod
+    def _notices(transport) -> list[int]:
+        return [i for i, (kind, _c) in enumerate(transport.msgs) if kind == "text"]
+
+    async def test_clarify_boundary_notifies_only_when_the_turn_ends(self):
+        no_panels = {"show_tool_timeline": False, "footer_stats": False, "show_thinking": False}
+        for preamble, settings in (("I need to ask first.", {}), (None, {}), ("Asking.", no_panels)):
+            with self.subTest(preamble=preamble, settings=settings):
+                _adapter, transport, turn = await self._turn(preamble, **settings)
+                await self._boundary(turn, "clarify")
+                self.assertEqual(self._notices(transport), [], transport.msgs)
+                self._answer("clarify")
+                turn.consumer.on_delta("You picked a. Done with it.")
+                await turn.settle(0.3)
+                await turn.finish("You picked a. Done with it.")
+                self.assertEqual(len(self._notices(transport)), 1, transport.msgs)
+
+    async def test_approval_boundary_notifies_after_the_final_send(self):
+        _adapter, transport, turn = await self._turn("I will delete the file.")
+        await self._boundary(turn, "approval")
+        self.assertEqual(self._notices(transport), [], transport.msgs)
+        self._answer("approval")
+        turn.consumer.on_delta("Deleted the file.")
+        await turn.settle(0.2)
+        await turn.finish("Deleted the file.")
+        notices = self._notices(transport)
+        self.assertEqual(len(notices), 1, transport.msgs)
+        self.assertIn("Deleted the file.", transport.msgs[notices[0] - 1][1])
+
+    async def test_stop_while_waiting_never_notifies(self):
+        adapter, transport, turn = await self._turn("I will delete the file.")
+        await self._boundary(turn, "approval")
+        self._answer("approval")
+        await adapter.interrupt_session_activity(self.KEY, "oc_x")
+        await adapter.send("oc_x", "Stopped.", reply_to="om_q", metadata={"notify": True})
+        await asyncio.sleep(0.1)
+        self.assertEqual(self._notices(transport), [], transport.msgs)
+        turn.consumer.finish(None)
+        await asyncio.wait_for(turn.task, 10)
 
 
 if __name__ == "__main__":
