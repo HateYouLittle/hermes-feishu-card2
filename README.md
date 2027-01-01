@@ -15,13 +15,17 @@ This plugin uses only the public Hermes plugin APIs (`register_platform`, public
 
 ![CardKit v1 Streaming Demo](docs/media/demo-streaming.gif)
 
-| Expanded Tool Execution & Markdown Table | Command Execution Approval (Card JSON 2.0) |
+| Collapsed Tool Panel & Paginated Markdown Table (`v0.2.4`) | Command Execution Approval (Card JSON 2.0) |
 | --- | --- |
 | ![Tool Timeline & Table](docs/media/01-tool-timeline.png) | ![Approval Card](docs/media/02-approval-card.png) |
 
-| Approval Resolved -> Next Approval Flow | Interactive `/model` Picker & Confirmation |
+| Approval Resolved -> Next Approval Flow | Interactive `/model` Picker & Confirmation (`zh`) |
 | --- | --- |
 | ![Approval Flow](docs/media/03-approval-flow.png) | ![Model Picker](docs/media/04-model-picker.png) ![Model Switched](docs/media/05-model-switched.png) |
+
+| Native Multi-Select Clarify Checkers (`v0.2.4`) | Multi-Select Resolved In-Place (`v0.2.4`) |
+| --- | --- |
+| ![Multi-Select Clarify](docs/media/06-clarify-multi-select.png) | ![Clarify Resolved](docs/media/07-clarify-resolved.png) |
 
 ## Why `feishu-card2` vs. the bundled `feishu-platform`
 
@@ -45,6 +49,9 @@ hermes plugins install HateYouLittle/hermes-feishu-card2
 
 # Configure FEISHU_CARD2_* credentials interactively
 hermes gateway setup
+
+# Enable Hermes's global streaming switch (defaults to false; required for typewriter streaming)
+hermes config set streaming.enabled true
 ```
 
 > Note: Disable the built-in `feishu` platform if you run `feishu_card2` with the same Feishu/Lark bot credentials to avoid duplicate WebSocket listeners.
@@ -310,7 +317,12 @@ hermes gateway setup
   - `FEISHU_CARD2_ALLOW_ALL_USERS` 只放开私聊（仅认 `true`/`1`/`yes`）；群聊/话题群仍须通过 `FEISHU_CARD2_GROUP_ALLOWED_CHATS`、`FEISHU_CARD2_ALLOWED_USERS`、配对或网关权限校验，否则丢弃
 - `FEISHU_CARD2_HOME_CHANNEL`（用于 `hermes cron run` 与 `hermes send --deliver feishu_card2`）
 
-### 2. 调整插件卡片开关（`config_schema`）
+### 2. 开启全局流式开关并调整插件卡片开关（`config_schema`）
+
+```bash
+# Hermes 全局流式总开关默认为 false，必须开启才能看到 CardKit 流式打字机效果
+hermes config set streaming.enabled true
+```
 
 ```bash
 hermes config set plugins.entries.feishu-card2.settings.streaming_enabled true
