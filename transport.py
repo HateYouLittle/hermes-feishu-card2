@@ -134,6 +134,7 @@ def _build_isolated_ws_client(
     auto_reconnect: bool = True,
     endpoint_timeout: tuple[float, float] = DEFAULT_WS_ENDPOINT_TIMEOUT,
     stop_event: Optional[threading.Event] = None,
+    on_connection_change: Optional[Callable[[bool], None]] = None,
 ) -> Any:
     """Create a per-instance ``lark.ws.Client`` subclass with isolated loop and HTTP timeout.
 
@@ -223,6 +224,18 @@ def _build_isolated_ws_client(
             ev = self._fatal_event
             if ev is not None and not ev.is_set():
                 ev.set()
+
+        def _report_connection(self, connected: bool) -> None:
+            if on_connection_change is not None and not self._is_stopping():
+                on_connection_change(connected)
+
+        async def _reconnect(self) -> None:
+            # Wrapped here instead of using the SDK's on_reconnecting/on_reconnected hooks, which
+            # not every supported lark-oapi release has.
+            self._report_connection(False)
+            await super()._reconnect()
+            if self._conn is not None:
+                self._report_connection(True)
 
         async def _idle_forever(self) -> None:
             ev = self._fatal_event
@@ -1078,6 +1091,7 @@ class FeishuTransport:
         on_card_action: Optional[Callable[[Any], Any]] = None,
         *,
         on_ws_exit: Optional[Callable[[Optional[BaseException]], Any]] = None,
+        on_connection_change: Optional[Callable[[bool], None]] = None,
     ) -> None:
         """Start lark_oapi WebSocket client in a dedicated background daemon thread."""
         with self._lock:
@@ -1120,6 +1134,14 @@ class FeishuTransport:
                 resp.toast = toast
                 return resp
 
+        def _notify_connection_change(connected: bool) -> None:
+            if on_connection_change is None:
+                return
+            try:
+                main_loop.call_soon_threadsafe(on_connection_change, connected)
+            except RuntimeError:  # main loop already closed
+                pass
+
         builder = lark.EventDispatcherHandler.builder("", "").register_p2_im_message_receive_v1(_handle_msg_sync)
         if on_card_action is not None:
             builder = builder.register_p2_card_action_trigger(_handle_card_sync)
@@ -1139,6 +1161,7 @@ class FeishuTransport:
                 domain=domain_url,
                 auto_reconnect=True,
                 stop_event=stop_event,
+                on_connection_change=_notify_connection_change,
             )
             self._ws_client = ws_client
 

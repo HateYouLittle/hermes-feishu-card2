@@ -1316,12 +1316,14 @@ class FeishuCard2Adapter(BasePlatformAdapter):
                 logger.warning(
                     "[feishu_card2] Bot identity probe returned no open_id; will re-probe on group inbound"
                 )
+            self._ws_down = False
             try:
                 self.transport.start_ws(
                     self._main_loop,
                     self._on_ws_message,
                     self._on_card_action,
                     on_ws_exit=self._on_ws_unexpected_exit,
+                    on_connection_change=self._on_ws_connection_change,
                 )
             except TypeError:
                 self.transport.start_ws(
@@ -1376,6 +1378,24 @@ class FeishuCard2Adapter(BasePlatformAdapter):
             self._bot_name = str(bot_info.get("app_name") or "")
             self._bot_probe_backoff = 0.0
             logger.info("[feishu_card2] Bot identity resolved on re-probe: %s", self._bot_open_id)
+
+    DEGRADED_STATUS_CODE = "feishu_ws_reconnecting"
+    DEGRADED_STATUS_MESSAGE = "Feishu long connection is down; messages are not received until it reconnects"
+
+    @property
+    def send_path_degraded(self) -> bool:
+        """True while the long connection is down; the host then publishes ``retrying``, not ``connected``."""
+        return getattr(self, "_ws_down", False)
+
+    def _on_ws_connection_change(self, connected: bool) -> None:
+        self._ws_down = not connected
+        if not self._running:
+            return
+        if connected:
+            self._mark_connected()
+        else:
+            logger.warning("[feishu_card2] WebSocket connection lost; reconnecting")
+            self._mark_degraded()
 
     async def _on_ws_unexpected_exit(self, exc: Optional[BaseException] = None) -> None:
         """Report unexpected WebSocket thread termination so GatewayRunner can reconnect."""
