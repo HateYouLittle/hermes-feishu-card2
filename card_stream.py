@@ -4640,6 +4640,14 @@ class CardStreamSession:
         async def _delayed() -> None:
             try:
                 await asyncio.sleep(max(0.01, delay_s))
+                # Only the wait is cancellable. Cancelling a request already sent leaves the
+                # server updated and ``_panel_inserted`` stale, so the final panel write fails.
+                # The card lock still orders this flush before finalize.
+                task = asyncio.current_task()
+                if task is not None and self._pending_panel_task is task:
+                    self._pending_panel_task = None
+                    self._bg_tasks.add(task)
+                    task.add_done_callback(self._bg_tasks.discard)
                 async with self._card_lock:
                     await self._flush_panel_locked()
             except asyncio.CancelledError:

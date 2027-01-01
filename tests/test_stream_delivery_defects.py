@@ -9,7 +9,15 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from _env_isolation import clear_hermes_session_env  # noqa: E402
-from _stream_harness import CREATE, PATCH_ELEMENT, PUT_CONTENT, Turn, make_adapter, make_session  # noqa: E402
+from _stream_harness import (  # noqa: E402
+    CREATE,
+    PATCH_ELEMENT,
+    POST_ELEMENTS,
+    PUT_CONTENT,
+    Turn,
+    make_adapter,
+    make_session,
+)
 
 
 def _lines(count: int) -> str:
@@ -149,6 +157,26 @@ class CardCreateFailureTest(_Base):
         await asyncio.sleep(0.05)
         self.assertTrue(await session.handle_frame("ANSWER part one."))
         self.assertFalse(await interim)
+
+
+class PanelRequestInFlightAtFinalizeTest(_Base):
+    async def test_finalize_does_not_cancel_a_panel_insert_already_sent(self):
+        adapter, transport = await make_adapter(self, panel_throttle_ms=100)
+        turn = Turn(adapter)
+        await turn.settle()
+        turn.consumer.on_delta("hello")
+        await turn.settle(0.3)
+        session = turn.session
+        transport.delay[POST_ELEMENTS] = 0.5
+        async with session._card_lock:  # a body write holds the card: the panel goes to its timer
+            await session.append_thinking_delta("thinking...")
+        for _ in range(200):
+            if any(kind == POST_ELEMENTS for kind, _eid in transport.calls):
+                break
+            await asyncio.sleep(0.01)
+        await turn.finish("hello world")
+        panel = transport.cards["c1"]["els"]["thinking_panel"]
+        self.assertFalse(panel["expanded"], panel["header"]["title"]["content"])
 
 
 if __name__ == "__main__":
