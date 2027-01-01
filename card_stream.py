@@ -100,6 +100,8 @@ _MAX_INTERIM_BODY_PARTS = 64
 _MAX_INTERIM_BODY_CHARS = 64 * 1024
 _MAX_ROLLOVER_DEPTH = 12
 _SESSION_IDLE_TTL_S = 30 * 60.0
+# A match of the final answer that starts mid-line must be this long to be trusted.
+_MIN_MIDLINE_MATCH_CHARS = 16
 # Background retries for a failed streaming_mode=False (the card would stay on "generating").
 _SETTINGS_CLOSE_RETRY_DELAYS_S = (2.0, 5.0, 15.0, 30.0)
 # Pause after a failed panel write (doubling up to the cap) instead of retrying on every delta.
@@ -411,11 +413,11 @@ def _align_final_with_stream(streamed: str, final: str, committed: int) -> Optio
     best: tuple[int, int] = (0, -1)  # (common length, start)
     start = streamed.find(probe)
     while start >= 0:
+        common = len(os.path.commonprefix((streamed[start : start + len(body)], body)))
         head = streamed[:start].rstrip(" \t")
-        if not head or head.endswith("\n"):
-            common = len(os.path.commonprefix((streamed[start : start + len(body)], body)))
-            if start + common >= committed:
-                best = max(best, (common, start))
+        at_line_start = not head or head.endswith("\n")
+        if (at_line_start or common >= _MIN_MIDLINE_MATCH_CHARS) and start + common >= committed:
+            best = max(best, (common, start))
         start = streamed.find(probe, start + 1)
     return streamed[: best[1]] + body if best[1] >= 0 else None
 
@@ -437,15 +439,18 @@ def _visible_prefix_len(shown: str, remaining: str) -> int:
     if last_line.strip() in {"```", "~~~"}:
         candidates.append(head.rstrip())
     for text in candidates:
-        start = 0
-        while start >= 0:
+        # Line starts, plus mid-line places where a response was appended without a break.
+        starts = {0} | {m.end() for m in re.finditer("\n", text)}
+        found = text.find(body[:_MIN_MIDLINE_MATCH_CHARS])
+        while found >= 0:
+            starts.add(found)
+            found = text.find(body[:_MIN_MIDLINE_MATCH_CHARS], found + 1)
+        for start in sorted(starts):  # earliest first: the longest overlap wins
             chunk = text[start:].lstrip()
             # A short match in the middle of the card is likely coincidence; resend then.
             if chunk and (start == 0 or len(chunk) >= 8 or chunk == body.rstrip()):
                 if body.startswith(chunk):
                     return lead + len(chunk)
-            newline = text.find("\n", start)
-            start = newline + 1 if newline >= 0 else -1
     return 0
 
 

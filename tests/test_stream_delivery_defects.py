@@ -69,6 +69,20 @@ class LongAnswerAfterToolRoundTest(_Base):
         self.assertEqual(len(set(shown)), 1100)
         self.assertEqual(len(shown), 1100, "answer text repeated across cards")
 
+    async def test_answer_joined_to_the_preamble_without_a_break(self):
+        adapter, transport = await make_adapter(self)
+        turn = Turn(adapter)
+        await turn.settle()
+        turn.consumer.on_delta("Let me look first.")
+        await turn.settle(0.3)
+        turn.consumer.on_delta(None)
+        answer = _lines(1100)
+        turn.consumer.on_delta(answer)
+        await turn.settle(0.5)
+        await turn.finish(answer.strip())
+        shown = _items(transport)
+        self.assertEqual(len(shown), 1100, "answer text repeated across cards")
+
     async def test_final_carrying_text_the_stream_never_showed_appends_only_the_tail(self):
         adapter, transport = await make_adapter(self)
         turn = Turn(adapter)
@@ -129,6 +143,19 @@ class FinalWriteFailureTest(_Base):
             with self.subTest(preamble=preamble):
                 transport = await self._run(preamble=preamble, chips=True)
                 self._assert_each_once(transport, "ANSWER-P1", "ANSWER-P2")
+
+    async def test_answer_joined_to_the_preamble_sends_only_the_unseen_tail(self):
+        adapter, transport = await make_adapter(self, show_thinking=False, footer_stats=False)
+        turn = Turn(adapter)
+        await turn.settle()
+        turn.consumer.on_delta("PREAMBLE text. ")
+        await turn.settle(0.3)
+        turn.consumer.on_delta(None)
+        turn.consumer.on_delta("ANSWER-P1 already visible.")
+        await turn.settle(0.5)
+        transport.fail[PUT_CONTENT] = 230099
+        await turn.finish("ANSWER-P1 already visible.\n\nANSWER-P2 is new.")
+        self._assert_each_once(transport, "ANSWER-P1", "ANSWER-P2")
 
     async def test_stream_timeout_rollover_does_not_drop_the_new_tail(self):
         transport = await self._run(preamble=True, chips=False, code=200850)
