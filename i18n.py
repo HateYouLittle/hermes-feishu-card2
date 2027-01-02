@@ -2,9 +2,13 @@
 
 from __future__ import annotations
 
+import logging
 from typing import Any, Optional
 
 from .config import DEFAULT_LANGUAGE, normalize_language
+
+logger = logging.getLogger(__name__)
+_WARNED_MISSING_KEYS: set[str] = set()
 
 MESSAGES: dict[str, dict[str, str]] = {
     # Post-card completion push notification (opt-in)
@@ -767,6 +771,14 @@ MESSAGES: dict[str, dict[str, str]] = {
         "en": "Feishu Card 2.0 Cron / Notifications",
         "zh": "Feishu Card 2.0 Cron / 通知投递",
     },
+    "setup_invalid_app_id_warning": {
+        "en": "Warning: Feishu/Lark App IDs normally start with 'cli_'. Double-check that you did not paste the App Secret.",
+        "zh": "提示：飞书/Lark App ID 通常以 'cli_' 开头，请确认未误填 App Secret。",
+    },
+    "setup_home_channel_manual_hint": {
+        "en": "Skipped automatic home channel setup (requires exactly one group chat_id). Set FEISHU_CARD2_HOME_CHANNEL manually if you need Cron deliveries.",
+        "zh": "已跳过默认通知群自动配置（需仅填写一个群 chat_id）；如需 Cron 定时投递，请手动设置 FEISHU_CARD2_HOME_CHANNEL。",
+    },
     "setup_complete": {
         "en": "🪶 Feishu Card 2.0 setup complete! Configure card options with `hermes config set plugins.entries.feishu-card2.settings.streaming_enabled true` (or set `language` to `zh` for Chinese).",
         "zh": "🪶 Feishu Card 2.0 配置已完成！可通过 `hermes config set plugins.entries.feishu-card2.settings.streaming_enabled true` 调整卡片开关。",
@@ -790,6 +802,9 @@ def t(key: str, lang: Optional[str] = None, **kwargs: Any) -> str:
     resolved = normalize_language(lang)
     entry = MESSAGES.get(key)
     if not entry:
+        if len(_WARNED_MISSING_KEYS) < 256 and key not in _WARNED_MISSING_KEYS:
+            _WARNED_MISSING_KEYS.add(key)
+            logger.warning("[feishu_card2] Missing i18n key: %r", key)
         return key
     template = entry.get(resolved) or entry.get(DEFAULT_LANGUAGE) or key
     if kwargs:

@@ -644,7 +644,7 @@ def parse_inbound_post_content(
     """Extract clean readable text and image keys from a Feishu rich-text (`post`) payload."""
     try:
         payload = json.loads(raw_content) if isinstance(raw_content, str) else raw_content
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, RecursionError):
         return "", []
     if not isinstance(payload, dict):
         return "", []
@@ -2723,11 +2723,36 @@ class FeishuCard2Adapter(BasePlatformAdapter):
         # Guard isinstance(str) so MagicMock headers never stringify into a shared dedup key.
         raw_event_id = getattr(getattr(data, "header", None), "event_id", "")
         event_id = raw_event_id.strip() if isinstance(raw_event_id, str) else ""
-        if event_id and self._dedup.is_duplicate(f"evt:{event_id}"):
-            return
-        if message_id and self._dedup.is_duplicate(message_id):
-            return
+        claimed_dedup: list[str] = []
+        if event_id:
+            evt_key = f"evt:{event_id}"
+            if self._dedup.is_duplicate(evt_key):
+                return
+            claimed_dedup.append(evt_key)
+        if message_id:
+            if self._dedup.is_duplicate(message_id):
+                return
+            claimed_dedup.append(message_id)
 
+        try:
+            await self._process_claimed_ws_message(data, event_obj, message, sender, message_id, earlier, lane)
+        except Exception:
+            discard = getattr(self._dedup, "discard", None)
+            if callable(discard):
+                for key in claimed_dedup:
+                    discard(key)
+            raise
+
+    async def _process_claimed_ws_message(
+        self,
+        data: Any,
+        event_obj: Any,
+        message: Any,
+        sender: Any,
+        message_id: str,
+        earlier: list[asyncio.Future],
+        lane: Optional[list[asyncio.Future]],
+    ) -> None:
         sender_type = str(getattr(sender, "sender_type", "") or "").lower()
         sender_id_obj = getattr(sender, "sender_id", None)
         sender_open_id = str(getattr(sender_id_obj, "open_id", "") or "").strip()
@@ -3013,7 +3038,7 @@ class FeishuCard2Adapter(BasePlatformAdapter):
             return [], [], []
         try:
             parsed = json.loads(raw_content) if raw_content else {}
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, RecursionError):
             parsed = {}
         if not isinstance(parsed, dict):
             parsed = {}
@@ -3151,7 +3176,7 @@ class FeishuCard2Adapter(BasePlatformAdapter):
         if msg_type == "text":
             try:
                 parsed = json.loads(raw_content) if raw_content else {}
-            except (TypeError, ValueError):
+            except (TypeError, ValueError, RecursionError):
                 parsed = {"text": raw_content}
             text = str(parsed.get("text") or "") if isinstance(parsed, dict) else str(raw_content)
             for key in sorted(mention_replacements, key=len, reverse=True):
@@ -3977,7 +4002,7 @@ class FeishuCard2Adapter(BasePlatformAdapter):
                 try:
                     parsed_val = json.loads(raw_val)
                     val = parsed_val if isinstance(parsed_val, dict) else None
-                except ValueError:
+                except (ValueError, RecursionError):
                     val = None
             elif isinstance(raw_val, dict):
                 val = raw_val

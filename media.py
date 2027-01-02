@@ -487,7 +487,10 @@ def _read_raw_file_bounded(raw_file: Any, limit: int, resource_type: str) -> byt
                         )
                 return bytes(buf)
             except TypeError:
-                data = raw_file.read()
+                try:
+                    data = raw_file.read(effective_limit + 1)
+                except TypeError:
+                    data = raw_file.read()
                 if len(data) > effective_limit:
                     validate_inbound_media_size(len(data), media_type=resource_type)
                     raise ValueError(
@@ -620,6 +623,13 @@ async def upload_image_bytes(transport: Any, data: bytes) -> Optional[str]:
     """Upload raw image bytes to POST /open-apis/im/v1/images and return ``image_key``."""
     if transport is None or not data:
         return None
+    if len(data) > MAX_FEISHU_IMAGE_BYTES:
+        logger.warning(
+            "[feishu_card2] Refusing image upload exceeding %d MB limit (%d bytes)",
+            MAX_FEISHU_IMAGE_BYTES // (1024 * 1024),
+            len(data),
+        )
+        return None
     from lark_oapi.api.im.v1 import CreateImageRequest, CreateImageRequestBody
 
     client = transport.ensure_client()
@@ -653,6 +663,13 @@ async def upload_file_bytes(
 ) -> Optional[str]:
     """Upload file/audio/video bytes to POST /open-apis/im/v1/files and return ``file_key``."""
     if transport is None or not data:
+        return None
+    if len(data) > MAX_FEISHU_FILE_BYTES:
+        logger.warning(
+            "[feishu_card2] Refusing file upload exceeding %d MB limit (%d bytes)",
+            MAX_FEISHU_FILE_BYTES // (1024 * 1024),
+            len(data),
+        )
         return None
     from lark_oapi.api.im.v1 import CreateFileRequest, CreateFileRequestBody
 

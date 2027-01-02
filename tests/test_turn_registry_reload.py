@@ -31,8 +31,13 @@ from hermes_feishu_card2.turn_registry import TurnContextRegistry  # noqa: E402
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from _env_isolation import clear_hermes_session_env  # noqa: E402
 
-_STATES_SLOT = "_hermes_feishu_card2_turn_registry_states"
-_CONFIG_SLOT = "_hermes_feishu_card2_config_getters"
+_RUNTIME_BRIDGE = "_hermes_feishu_card2_runtime_state"
+
+
+def _bridge_dict(attr: str) -> dict:
+    mod = sys.modules.get(_RUNTIME_BRIDGE)
+    slot = getattr(mod, attr, None) if mod is not None else None
+    return slot if isinstance(slot, dict) else {}
 
 
 class _RecordingSession:
@@ -228,10 +233,11 @@ class TestTurnRegistryHotReload(unittest.IsolatedAsyncioTestCase):
             _load_package(pkg_b)
             turn_b = importlib.import_module(f"{pkg_b}.turn_registry")
 
-            states = sys.__dict__.get(_STATES_SLOT, {})
+            states = _bridge_dict("turn_registry_states")
             self.assertIn(key_a, states)
             self.assertIn(key_b, states)
             self.assertIsNot(states[key_a], states[key_b])
+            self.assertFalse(any(k.startswith("_hermes_feishu_card2_") for k in sys.__dict__))
 
             reg_a = turn_a.get_turn_registry()
             reg_b = turn_b.get_turn_registry()
@@ -270,9 +276,7 @@ class TestTurnRegistryHotReload(unittest.IsolatedAsyncioTestCase):
             for parent in reversed(created_parents):
                 sys.modules.pop(parent, None)
             for key in (key_a, key_b):
-                live_states = sys.__dict__.get(_STATES_SLOT)
-                if isinstance(live_states, dict):
-                    live_states.pop(key, None)
+                _bridge_dict("turn_registry_states").pop(key, None)
 
     async def test_old_config_getter_sees_new_register_and_adapter_rewires(self) -> None:
         package_name = "hermes_plugins.feishu_card2_config_reload"
@@ -326,12 +330,8 @@ class TestTurnRegistryHotReload(unittest.IsolatedAsyncioTestCase):
             sys.modules.update(prior_modules)
             for parent in reversed(created_parents):
                 sys.modules.pop(parent, None)
-            live_config_slot = sys.__dict__.get(_CONFIG_SLOT)
-            if isinstance(live_config_slot, dict):
-                live_config_slot.pop(config_key, None)
-            live_states = sys.__dict__.get(_STATES_SLOT)
-            if isinstance(live_states, dict):
-                live_states.pop(state_key, None)
+            _bridge_dict("config_getters").pop(config_key, None)
+            _bridge_dict("turn_registry_states").pop(state_key, None)
 
     def test_lookup_for_hook_unwraps_platform_enum_surface(self) -> None:
         loop = asyncio.new_event_loop()

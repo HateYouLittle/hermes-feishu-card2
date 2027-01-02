@@ -1318,14 +1318,28 @@ class CardStreamSession:
         if self._interim_body_parts and self.segment_start_offset == 0 and not getattr(
             self, "_final_answer_installed", False
         ):
-            return self._compose_interim_body(tail, with_chips=False)
+            composed = self._compose_interim_body(tail, with_chips=False)
+            stripped_tail = (tail or "").strip()
+            if stripped_tail and composed.endswith(f"\n\n{stripped_tail}"):
+                prefix_len = len(composed) - len(stripped_tail)
+            elif not stripped_tail:
+                prefix_len = len(composed)
+            elif composed != stripped_tail:
+                prefix_len = len(composed)
+            else:
+                prefix_len = 0
+            self._last_composed_raw_seg = composed
+            self._last_composed_interim_prefix_len = prefix_len
+            return composed
+        self._last_composed_raw_seg = ""
+        self._last_composed_interim_prefix_len = 0
         return tail
 
     @staticmethod
     def _strip_control_chars(text: str) -> str:
         return _CONTROL_CHARS_RE.sub("", text or "")
 
-    def _render_prose(self, text: str, *, escape_tags: bool = False) -> str:
+    def _render_prose(self, text: str, *, escape_tags: bool = True) -> str:
         cleaned = self._strip_control_chars(text)
         # Mentions are neutralized during untrusted-prose sanitization; only resolver-validated
         # ``@Name`` rewrites inject mention tags afterwards (never model-forged markup).
@@ -1339,7 +1353,7 @@ class CardStreamSession:
         Used by byte-budget probes, split sizing and pure-prose writes. Chips are composed by
         :meth:`_render_with_chips` as separate trusted segments (no placeholder tokens).
         """
-        return self._render_prose(raw, escape_tags=False)
+        return self._render_prose(raw, escape_tags=True)
 
     def _render_body_static(self, raw: str) -> str:
         """Static-fallback variant (escape_tags=True). Chips never pass through as trusted markup."""
@@ -1385,7 +1399,7 @@ class CardStreamSession:
             head_raw = f"{head_raw.rstrip()}\n{fence[0]}"
         return self._render_with_chips(head_raw, compose_interim=False)
 
-    def _render_segments(self, segments: list[tuple[str, str]], *, escape_tags: bool = False) -> str:
+    def _render_segments(self, segments: list[tuple[str, str]], *, escape_tags: bool = True) -> str:
         out: list[tuple[str, str]] = []
         for kind, text in segments:
             if kind == "chips":
@@ -1907,25 +1921,32 @@ class CardStreamSession:
     async def _clear_hidden_notice_and_finalize_footer_locked(self, *, compute_stats: bool) -> None:
         """Drop the transient hidden-panel busy-ack and leave only the final footer (if any).
         Deletes (or blanks) the grey element when nothing else remains so no stale ack lingers;
-        cleanup failures are WARNING-logged without blocking finalization."""
+        cleanup failures preserve the hidden-ack flags so later virtual-id clears can retry."""
+        prev_notice = self._hidden_panel_notice
         used = self._hidden_panel_footer_used
         self._hidden_panel_notice = ""
         self._hidden_panel_footer_used = False
         if not (compute_stats or used):
             return
+        cleaned_ok = True
         try:
             if compute_stats:
                 self._stats_elapsed, self._stats_tools = self._format_footer_stats()
             if self._combined_footer_note():
-                if not await self._write_footer_note_locked():
+                cleaned_ok = await self._write_footer_note_locked()
+                if not cleaned_ok:
                     logger.warning(
                         "[feishu_card2] CardKit footer_note final write failed card=%s",
                         self.card_id,
                     )
             elif self._footer_note:
-                await self._clear_grey_footer_locked()
+                cleaned_ok = await self._clear_grey_footer_locked()
         except Exception as exc:  # noqa: BLE001 - footer cleanup must never break finalization
+            cleaned_ok = False
             logger.warning("[feishu_card2] footer finalize cleanup failed (card=%s): %s", self.card_id, exc)
+        if not cleaned_ok and used:
+            self._hidden_panel_notice = prev_notice
+            self._hidden_panel_footer_used = True
 
     def _count_footer_tools(self) -> int:
         """Count distinct tool invocations across rollovers without double-counting ``delegate_task`` + ``🤖 role``."""
@@ -2316,6 +2337,7 @@ class CardStreamSession:
                 self._carry_prefix = ""
                 self.segment_start_offset = 0
                 self._last_committed_raw_len = 0
+                self._last_committed_raw = ""
                 self.full_text = clean_text
                 return
         self.full_text = clean_text
@@ -3550,14 +3572,16 @@ class CardStreamSession:
         interim_prefix_len = 0
         stripped_lead = 0
         if self.segment_start_offset == 0 and self._interim_body_parts:
-            # ``raw_seg`` is "<interim>\n\n<full_text.strip()>". The interim characters are not part
-            # of ``full_text``; its stripped leading whitespace is. Measure from the interim parts,
-            # because ``full_text`` may have grown while this rollover awaited.
-            interim = self._compose_interim_body("", with_chips=False)
-            if raw_seg.startswith(f"{interim}\n\n"):
-                interim_prefix_len = len(interim) + 2
-            elif raw_seg == interim and raw_seg != self.full_text.strip():
-                interim_prefix_len = len(interim)
+            # Prefer the exact prefix length captured when ``raw_seg`` was composed (same tail
+            # deduplication basis), falling back to measuring against interim parts when needed.
+            if raw_seg == getattr(self, "_last_composed_raw_seg", ""):
+                interim_prefix_len = int(getattr(self, "_last_composed_interim_prefix_len", 0) or 0)
+            else:
+                interim = self._compose_interim_body("", with_chips=False)
+                if raw_seg.startswith(f"{interim}\n\n"):
+                    interim_prefix_len = len(interim) + 2
+                elif raw_seg == interim and raw_seg != self.full_text.strip():
+                    interim_prefix_len = len(interim)
             stripped_lead = len(self.full_text) - len(self.full_text.lstrip())
         if effective_cut > len(self._carry_prefix) + interim_prefix_len:
             consumed_from_full = effective_cut - len(self._carry_prefix) - interim_prefix_len + stripped_lead
@@ -4825,12 +4849,15 @@ class CardStreamManager:
         self._recent_final_cards: OrderedDict[tuple[str, str], tuple[CardStreamSession, float]] = OrderedDict()
         # Cards closed at a prompt boundary that still owe their completion notice.
         self._deferred_notify: OrderedDict[tuple[str, str], CardStreamSession] = OrderedDict()
+        self._deferred_notify_at: dict[tuple[str, str], float] = {}
 
     def _track_deferred_notify(self, key: tuple[str, str], session: CardStreamSession) -> None:
         if getattr(session, "_completion_notify_deferred", False):
             self._deferred_notify[key] = session
+            self._deferred_notify_at[key] = time.monotonic()
             while len(self._deferred_notify) > _MAX_RECENT_FINAL_CARDS:
-                self._deferred_notify.popitem(last=False)
+                evicted_key, _ = self._deferred_notify.popitem(last=False)
+                self._deferred_notify_at.pop(evicted_key, None)
             return
         owed = self._deferred_notify.get(key)
         # A later card of the same session finished the turn and sends its own notice.
@@ -4838,6 +4865,7 @@ class CardStreamManager:
             owed, _owner_session_key(session)
         ):
             self._deferred_notify.pop(key, None)
+            self._deferred_notify_at.pop(key, None)
 
     def notify_after_final_send(
         self, chat_id: str, *, thread_id: Optional[str] = None, reply_to: Optional[str] = None
@@ -4849,6 +4877,7 @@ class CardStreamManager:
         if session is None or not _final_send_belongs_to(session, reply_to, caller_key):
             return
         self._deferred_notify.pop(key, None)
+        self._deferred_notify_at.pop(key, None)
         session._schedule_completion_notify()
 
     def _key(self, chat_id: str, thread_id: Optional[str]) -> tuple[str, str]:
@@ -4913,6 +4942,16 @@ class CardStreamManager:
             self._close_pruned_session(sess)
             self._registry.unregister_stream(sess)
 
+        # Sweep expired entries in recent_final_cards and deferred_notify so finished sessions do not linger.
+        for key, (_sess, finalized_at) in list(self._recent_final_cards.items()):
+            if now - finalized_at > RECENT_FOOTER_WINDOW_S:
+                self._recent_final_cards.pop(key, None)
+        for key in list(self._deferred_notify.keys()):
+            ts = self._deferred_notify_at.get(key)
+            if ts is not None and now - ts > ttl_s:
+                self._deferred_notify.pop(key, None)
+                self._deferred_notify_at.pop(key, None)
+
     def _close_pruned_session(self, sess: Any) -> None:
         """Really close an evicted card (streaming_mode, stop bar, panel) under its lock in the background."""
         sess._cancel_timers()
@@ -4960,6 +4999,7 @@ class CardStreamManager:
         self._pending_final_cards.clear()
         self._recent_final_cards.clear()
         self._deferred_notify.clear()
+        self._deferred_notify_at.clear()
         if "_turn_sessions" in self.__dict__:
             self._turn_sessions.clear()
 

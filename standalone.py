@@ -107,7 +107,7 @@ async def standalone_send(
     try:
         if message and message.strip():
             def _cron_card_factory(chunk_md: str) -> dict[str, Any]:
-                probe_title = t("standalone_cont_title", lang, title=title, idx=99, total=99)
+                probe_title = t("standalone_cont_title", lang, title=title, idx=999, total=999)
                 return build_cron_card(probe_title, chunk_md, status=status, lang=lang)
 
             # Card JSON is embedded as a string in the request body: measure the double-escaped size.
@@ -303,6 +303,9 @@ async def standalone_send(
             "chat_id": chat_id,
             **outcome.split_fields(),
         }
+    except Exception as exc:
+        never = request_never_left(exc)
+        return outcome.failure(send_error(exc, nothing_sent=never), never_sent=never)
     finally:
         if owns_transport:
             aclose_fn = getattr(tr, "aclose", None)
