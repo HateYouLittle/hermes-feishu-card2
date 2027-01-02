@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
 import logging
 import os
@@ -14,12 +15,26 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Coroutine, Optional
 
-from gateway.approval_actor import (
-    approval_refusal,
-    clarify_refusal,
-    picker_refusal,
-    refusal_text,
-)
+try:
+    from gateway.approval_actor import (
+        approval_refusal,
+        clarify_refusal,
+        picker_refusal,
+        refusal_text,
+    )
+except ImportError:  # pragma: no cover - defensive fallback if host moves approval_actor
+    def approval_refusal(*_args: Any, **_kwargs: Any) -> Optional[str]:
+        return "unauthorized"
+
+    def clarify_refusal(*_args: Any, **_kwargs: Any) -> Optional[str]:
+        return "unauthorized"
+
+    def picker_refusal(*_args: Any, **_kwargs: Any) -> Optional[str]:
+        return "unauthorized"
+
+    def refusal_text(refusal: Any) -> str:
+        return str(refusal or "Unauthorized")
+
 try:
     from gateway.approval_actor import approval_is_list_only
 except ImportError:  # pragma: no cover - backward compatibility with older Hermes versions
@@ -44,8 +59,23 @@ except ImportError:  # pragma: no cover - backward compatibility with older Herm
     resolve_slash_confirm = None
 
 from gateway.platforms.event import MessageEvent, MessageType, SessionSource
-from tools.approval import resolve_gateway_approval_card
-from tools.clarify_gateway import get_pending, mark_awaiting_text, resolve_gateway_clarify
+try:
+    from tools.approval import resolve_gateway_approval_card
+except ImportError:  # pragma: no cover - defensive fallback
+    def resolve_gateway_approval_card(*_args: Any, **_kwargs: Any) -> int:
+        return 0
+
+try:
+    from tools.clarify_gateway import get_pending, mark_awaiting_text, resolve_gateway_clarify
+except ImportError:  # pragma: no cover - defensive fallback
+    def get_pending(*_args: Any, **_kwargs: Any) -> Any:
+        return None
+
+    def mark_awaiting_text(*_args: Any, **_kwargs: Any) -> None:
+        return None
+
+    def resolve_gateway_clarify(*_args: Any, **_kwargs: Any) -> bool:
+        return False
 
 from .card_builder import (
     CLARIFY_MULTI_CHECKER_LIMIT,
@@ -129,6 +159,7 @@ class CardCallbackContext:
     form_value: Optional[dict[str, Any]]
     action_name: str = ""
     option: Any = None
+    event_id: str = ""
 
 
 _DEFAULT_PICKER_TTL_SECONDS = 1800.0
@@ -184,12 +215,14 @@ def extract_card_callback(data: Any) -> CardCallbackContext:
 
     action_tag = str(getattr(action, "tag", "") or "").strip()
     action_name = str(getattr(action, "name", "") or "").strip()
+    raw_event_id = getattr(getattr(data, "header", None), "event_id", "")
+    event_id = raw_event_id.strip() if isinstance(raw_event_id, str) else ""
     raw_value = getattr(action, "value", None)
     if isinstance(raw_value, str):
         try:
             loaded = json.loads(raw_value)
             action_value = loaded if isinstance(loaded, dict) else {"value": raw_value}
-        except ValueError:
+        except (ValueError, RecursionError):
             action_value = {"value": raw_value}
     elif isinstance(raw_value, dict):
         action_value = dict(raw_value)
@@ -211,6 +244,7 @@ def extract_card_callback(data: Any) -> CardCallbackContext:
         form_value=form_value,
         action_name=action_name,
         option=option,
+        event_id=event_id,
     )
 
 
@@ -271,6 +305,8 @@ class CardActionRouter:
     _MAX_VAULT_CODE_ENTRIES = 128
     _MAX_HANDLED_RESULTS = 512
     _HANDLED_RESULT_TTL_SECONDS = 1800.0
+    _MAX_CALLBACK_EVENTS = 512
+    _CALLBACK_EVENT_TTL_SECONDS = 300.0
 
     def __init__(self, adapter: Any) -> None:
         self._adapter = adapter
@@ -285,6 +321,8 @@ class CardActionRouter:
         self._vault_codes: OrderedDict[str, ActiveVaultCodeState] = OrderedDict()
         self._active_update_prompt: Optional[tuple[str, str]] = None  # (prompt_id, chat_id)
         self._answered_update_prompts: OrderedDict[str, float] = OrderedDict()
+        # event_id -> (handled_at, cached response) populated only AFTER successful handling.
+        self._seen_callback_events: OrderedDict[str, tuple[float, Any]] = OrderedDict()
         # "<kind>:<id>" -> (handled_at, chat_id, rendered result card); replayed on duplicate clicks.
         self._handled_results: OrderedDict[str, tuple[float, str, dict[str, Any]]] = OrderedDict()
 
@@ -464,6 +502,8 @@ class CardActionRouter:
                 self._handled_results.pop(f"clarify:{clarify_id}", None)
                 if normalized is not None:
                     self._clarify_choices[clarify_id] = normalized
+                else:
+                    self._clarify_choices.pop(clarify_id, None)
                 self._clarify_messages[clarify_id] = (
                     message_id,
                     question,
@@ -664,26 +704,60 @@ class CardActionRouter:
             )
         return False
 
+    def _get_cached_callback_event(self, event_id: str) -> Any:
+        if not event_id:
+            return None
+        now = time.monotonic()
+        with self._lock:
+            while self._seen_callback_events:
+                oldest_id, (ts, _resp) = next(iter(self._seen_callback_events.items()))
+                if len(self._seen_callback_events) > self._MAX_CALLBACK_EVENTS or now - ts > self._CALLBACK_EVENT_TTL_SECONDS:
+                    self._seen_callback_events.pop(oldest_id, None)
+                    continue
+                break
+            entry = self._seen_callback_events.get(event_id)
+            if entry is not None and now - entry[0] <= self._CALLBACK_EVENT_TTL_SECONDS:
+                return entry[1]
+            return None
+
+    def _remember_callback_event(self, event_id: str, resp: Any) -> None:
+        if not event_id:
+            return
+        now = time.monotonic()
+        with self._lock:
+            self._seen_callback_events[event_id] = (now, resp)
+            self._seen_callback_events.move_to_end(event_id)
+            while len(self._seen_callback_events) > self._MAX_CALLBACK_EVENTS:
+                self._seen_callback_events.popitem(last=False)
+
     def handle_action_sync(self, data: Any) -> Any:
         """Process a card.action.trigger event synchronously within 3 seconds."""
         ctx = extract_card_callback(data)
+        if ctx.event_id:
+            cached = self._get_cached_callback_event(ctx.event_id)
+            if cached is not None:
+                return cached
         route = str(ctx.action_value.get("hermes_route") or "").strip().lower()
 
         if route == "approval":
-            return self._handle_approval(ctx)
-        if route == "clarify":
-            return self._handle_clarify(ctx)
-        if route == "picker":
-            return self._handle_picker(ctx)
-        if route == "slash_confirm":
-            return self._handle_slash_confirm(ctx)
-        if route == "vault_code":
-            return self._handle_vault_code(ctx)
-        if route == "update_prompt":
-            return self._handle_update_prompt(ctx)
-        if route == "stream_stop":
-            return self._handle_stream_stop(ctx)
-        return self._handle_custom_or_form(ctx)
+            resp = self._handle_approval(ctx)
+        elif route == "clarify":
+            resp = self._handle_clarify(ctx)
+        elif route == "picker":
+            resp = self._handle_picker(ctx)
+        elif route == "slash_confirm":
+            resp = self._handle_slash_confirm(ctx)
+        elif route == "vault_code":
+            resp = self._handle_vault_code(ctx)
+        elif route == "update_prompt":
+            resp = self._handle_update_prompt(ctx)
+        elif route == "stream_stop":
+            resp = self._handle_stream_stop(ctx)
+        else:
+            resp = self._handle_custom_or_form(ctx)
+        if ctx.event_id:
+            self._remember_callback_event(ctx.event_id, resp)
+        return resp
 
     def _handle_approval(self, ctx: CardCallbackContext) -> Any:
         lang = self._language
@@ -1465,7 +1539,17 @@ class CardActionRouter:
                 toast_type="warning",
             )
         try:
-            accepted = bool(popped.submit(code))
+            submit_res = popped.submit(code)
+            if inspect.isawaitable(submit_res):
+                if inspect.iscoroutine(submit_res):
+                    submit_res.close()
+                logger.warning(
+                    "[feishu_card2] vault code submit callback returned awaitable for site=%s; rejecting sync submit",
+                    popped.site,
+                )
+                accepted = False
+            else:
+                accepted = bool(submit_res)
         except Exception as exc:
             # Never log `code`!
             logger.warning("[feishu_card2] vault code submit callback failed for site=%s: %s", popped.site, exc)
@@ -1721,10 +1805,6 @@ class CardActionRouter:
                     thread_id=thread_id,
                     card_message_id=ctx.open_message_id,
                 )
-            else:
-                has_active = getattr(stream_mgr, "has_active_session", None)
-                if callable(has_active) and has_active(chat_id, thread_id=thread_id):
-                    active_session = True
 
         admitted = self._is_actor_admitted(ctx.clicker_id, chat_id)
         if not admitted:

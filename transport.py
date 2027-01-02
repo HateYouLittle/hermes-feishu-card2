@@ -282,14 +282,17 @@ def _build_isolated_ws_client(
                 raise self._fatal_exc
 
         async def _connect(self) -> None:
+            if self._conn is not None or self._is_stopping():
+                return
+            # Fetch endpoint URL before taking _lock so stop_ws/_disconnect is not blocked for up to 30s.
+            raw_url = await asyncio.to_thread(self._get_conn_url)
+            if self._is_stopping():
+                return
             await self._lock.acquire()
             if self._conn is not None or self._is_stopping():
                 self._lock.release()
                 return
             try:
-                raw_url = await asyncio.to_thread(self._get_conn_url)
-                if self._is_stopping():
-                    return
                 conn_host = getattr(self, "_connection_host", None)
                 conn_url = build_conn_url(raw_url, conn_host) if callable(build_conn_url) else raw_url
                 parsed = urlparse(conn_url)
@@ -589,6 +592,13 @@ class FeishuTransport:
                     old_loop.call_soon_threadsafe(old_loop.create_task, old_client.aclose())
                 except RuntimeError:
                     pass
+            elif not getattr(old_client, "is_closed", False):
+                close_sync = getattr(old_client, "close", None)
+                if callable(close_sync):
+                    try:
+                        close_sync()
+                    except Exception:
+                        pass
         import httpx
 
         self._http_client = httpx.AsyncClient(

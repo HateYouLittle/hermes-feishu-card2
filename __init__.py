@@ -10,6 +10,8 @@ from __future__ import annotations
 import dataclasses
 import re
 import sys
+import threading
+import types
 from pathlib import Path
 from typing import Any, Callable, Optional
 
@@ -34,7 +36,7 @@ from .config import (
 __all__ = ["register"]
 
 _PLUGIN_CONFIG_GETTER: Optional[Callable[[str, Any], Any]] = None
-_CONFIG_GETTERS_SLOTS_KEY = "_hermes_feishu_card2_config_getters"
+_RUNTIME_STATE_MODULE = "_hermes_feishu_card2_runtime_state"
 _CONFIG_GETTER_SLOT_KEY: tuple[str, str] = (__name__, str(Path(__file__).resolve()))
 _DISPATCH_LIFECYCLE_HOOK: Optional[Callable[[str, dict[str, Any]], Any]] = None
 
@@ -43,8 +45,17 @@ def _config_getter_slot_key() -> tuple[str, str]:
     return _CONFIG_GETTER_SLOT_KEY
 
 
+_RUNTIME_BRIDGE_LOCK = threading.Lock()
+
+
 def _get_config_getter_slot() -> dict[tuple[str, str], Optional[Callable[[str, Any], Any]]]:
-    return sys.__dict__.setdefault(_CONFIG_GETTERS_SLOTS_KEY, {})
+    with _RUNTIME_BRIDGE_LOCK:
+        bridge = sys.modules.setdefault(_RUNTIME_STATE_MODULE, types.ModuleType(_RUNTIME_STATE_MODULE))
+        slots = getattr(bridge, "config_getters", None)
+        if not isinstance(slots, dict):
+            slots = {}
+            bridge.config_getters = slots  # type: ignore[attr-defined]
+        return slots
 
 
 _HOOK_NAMES = (
@@ -99,7 +110,8 @@ def _validate_target_ref(ref: str) -> bool | str:
 
 def get_plugin_config(key: str, default: Any = None) -> Any:
     """Read plugin settings via the active PluginContext getter when registered."""
-    slots = sys.__dict__.get(_CONFIG_GETTERS_SLOTS_KEY)
+    bridge = sys.modules.get(_RUNTIME_STATE_MODULE)
+    slots = getattr(bridge, "config_getters", None) if bridge is not None else None
     getter = slots.get(_CONFIG_GETTER_SLOT_KEY) if isinstance(slots, dict) else None
     if getter is None:
         getter = _PLUGIN_CONFIG_GETTER

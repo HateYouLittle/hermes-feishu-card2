@@ -373,6 +373,8 @@ def _clean_summary_text(summary: str) -> str:
 def _sanitize_inline_code(value: str, *, max_len: int = 120) -> str:
     """Sanitize untrusted text for safe interpolation inside single-backtick inline code."""
     cleaned = " ".join(str(value or "").replace("`", "'").split())
+    cleaned = neutralize_invalid_user_tags(cleaned, allow_mentions=False)
+    cleaned = escape_lark_tag_openers(cleaned)
     return cleaned[:max_len]
 
 
@@ -1345,9 +1347,9 @@ def build_model_picker_card(
             "content": t(
                 "model_picker_info",
                 lang,
-                current_provider=current_provider,
-                current_model=current_model,
-                active_provider=active_provider,
+                current_provider=_sanitize_inline_code(current_provider, max_len=80),
+                current_model=_sanitize_inline_code(current_model, max_len=120),
+                active_provider=_sanitize_inline_code(active_provider, max_len=80),
                 page=clamped_page + 1,
                 total_pages=total_pages,
             ),

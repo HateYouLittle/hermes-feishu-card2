@@ -3,15 +3,57 @@
 from __future__ import annotations
 
 from typing import Any, Callable, Optional
+import re
 
-from hermes_cli.cli_output import print_info, print_success, print_warning
-from hermes_cli.gateway_setup_wizard import (
-    offer_home_channel,
-    print_setup_header,
-    prompt_csv,
-    save_env_values,
-)
-from hermes_cli.setup import prompt, prompt_choice
+try:
+    from hermes_cli.cli_output import print_info, print_success, print_warning
+    from hermes_cli.gateway_setup_wizard import (
+        offer_home_channel,
+        print_setup_header,
+        prompt_csv,
+        save_env_values,
+    )
+    from hermes_cli.setup import prompt, prompt_choice
+except ImportError:  # pragma: no cover - defensive fallback if host CLI helpers move
+    def print_info(msg: str) -> None:
+        print(msg)
+
+    def print_success(msg: str) -> None:
+        print(msg)
+
+    def print_warning(msg: str) -> None:
+        print(msg)
+
+    def print_setup_header(msg: str) -> None:
+        print(msg)
+
+    def prompt(msg: str, password: bool = False) -> str:
+        if password:
+            import getpass
+            return getpass.getpass(f"{msg}: ")
+        return input(f"{msg}: ")
+
+    def prompt_csv(msg: str, default: str = "") -> str:
+        return input(f"{msg}: ") or default
+
+    def prompt_choice(msg: str, choices: list[str], default: int = 0) -> int:
+        print(msg)
+        for idx, label in enumerate(choices, 1):
+            print(f"  {idx}. {label}")
+        raw = input(f"Choice [{default + 1}]: ").strip()
+        try:
+            picked = int(raw) - 1
+            if 0 <= picked < len(choices):
+                return picked
+        except ValueError:
+            pass
+        return default
+
+    def save_env_values(**_values: str) -> None:
+        raise RuntimeError("hermes_cli.gateway_setup_wizard.save_env_values is unavailable")
+
+    def offer_home_channel(_env_var: str, _chat_id: str, _label: str) -> None:
+        return None
 
 from .config import (
     DEFAULT_LANGUAGE,
@@ -61,6 +103,8 @@ def interactive_setup(
     if not app_secret:
         print_warning(t("setup_skipped_app_secret", lang))
         return
+    if not re.fullmatch(r"cli_[A-Za-z0-9_-]+", app_id):
+        print_warning(t("setup_invalid_app_id_warning", lang))
 
     domain_idx = prompt_choice(
         t("setup_prompt_domain", lang),
@@ -102,4 +146,6 @@ def interactive_setup(
     home_candidates = [c for c in group_chats.split(",") if c.strip()] if group_chats else []
     if len(home_candidates) == 1:
         offer_home_channel(ENV_HOME_CHANNEL, home_candidates[0].strip(), t("setup_home_channel_label", lang))
+    else:
+        print_warning(t("setup_home_channel_manual_hint", lang))
     print_success(t("setup_complete", lang))

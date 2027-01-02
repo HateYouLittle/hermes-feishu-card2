@@ -90,10 +90,13 @@ def parse_bool(value: Any, default: bool = False) -> bool:
     if value is None:
         return default
     token = str(value).strip().lower()
+    if not token:
+        return default
     if token in _TRUTHY:
         return True
     if token in _FALSY:
         return False
+    logger.warning("[feishu_card2] Unrecognized boolean setting %r; falling back to %r", value, default)
     return default
 
 
@@ -137,8 +140,18 @@ def parse_int(value: Any, default: int, *, min_value: int = 0, max_value: int = 
     try:
         parsed = int(value)
     except (TypeError, ValueError, OverflowError):
+        logger.warning("[feishu_card2] Invalid integer setting %r; falling back to %d", value, default)
         return default
-    return max(min_value, min(parsed, max_value))
+    clamped = max(min_value, min(parsed, max_value))
+    if clamped != parsed:
+        logger.debug(
+            "[feishu_card2] Integer setting %d out of range [%d, %d]; clamped to %d",
+            parsed,
+            min_value,
+            max_value,
+            clamped,
+        )
+    return clamped
 
 
 def normalize_language(value: Any) -> str:
@@ -221,6 +234,19 @@ def is_allowed_domain_url(url: str) -> bool:
     return False
 
 
+def _redact_url_for_log(raw: str) -> str:
+    """Strip userinfo, query, and fragment so rejected domain URLs never leak secrets into logs."""
+    try:
+        parsed = urlparse(raw)
+        scheme = (parsed.scheme or "").lower()
+        host = (parsed.hostname or "").lower()
+        if scheme and host:
+            return f"{scheme}://{host}"
+    except ValueError:
+        pass
+    return "<invalid-url>"
+
+
 def normalize_domain(value: Any) -> str:
     """Normalize domain to 'feishu', 'lark', or an explicit HTTPS (or loopback HTTP) base URL."""
     if value is None:
@@ -238,13 +264,13 @@ def normalize_domain(value: Any) -> str:
             return token.rstrip("/")
         logger.warning(
             "[feishu_card2] Rejecting invalid or non-HTTPS remote domain %r; falling back to %r",
-            token,
+            _redact_url_for_log(token),
             DEFAULT_DOMAIN,
         )
         return DEFAULT_DOMAIN
     logger.warning(
         "[feishu_card2] Unrecognized domain %r; falling back to %r",
-        token,
+        _redact_url_for_log(token) if ("@" in token or "://" in token or token.startswith("//")) else token[:64],
         DEFAULT_DOMAIN,
     )
     return DEFAULT_DOMAIN
@@ -443,10 +469,13 @@ def resolve_behavior_settings(
 
 def check_requirements() -> bool:
     """Read-only probe checking that required runtime deps are importable without side effects."""
-    return (
-        importlib.util.find_spec("lark_oapi") is not None
-        and importlib.util.find_spec("httpx") is not None
-    )
+    for pkg in ("lark_oapi", "httpx", "requests", "websockets"):
+        try:
+            if importlib.util.find_spec(pkg) is None:
+                return False
+        except (ValueError, ImportError):
+            return False
+    return True
 
 
 def validate_config(config: Any) -> bool:

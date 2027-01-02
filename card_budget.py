@@ -717,12 +717,15 @@ def _candidate_break_positions_tiered(text: str) -> tuple[list[int], list[int]]:
                 break
             preferred.add(idx)
             pos = idx + len(sep)
-    # Heading starts & single newlines
+    # Heading starts & single newlines (never split between a table header row and its separator row)
+    raw_lines = text.splitlines(keepends=True)
     offset = 0
-    for line in text.splitlines(keepends=True):
+    for idx, line in enumerate(raw_lines):
         if _HEADING_RE.match(line) and offset > 0:
             preferred.add(offset)
         offset += len(line)
+        if idx + 1 < len(raw_lines) and _is_table_separator(raw_lines[idx + 1]):
+            continue
         lines_set.add(offset)
     n = len(text)
     pref_sorted = sorted((b for b in preferred if 0 < b < n), reverse=True)

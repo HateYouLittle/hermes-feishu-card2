@@ -13,6 +13,7 @@ import logging
 import sys
 import threading
 import time
+import types
 from collections import OrderedDict, deque
 from pathlib import Path
 from typing import Any, Optional
@@ -24,6 +25,7 @@ from .config import PLATFORM_NAME
 logger = logging.getLogger(__name__)
 
 DEFAULT_TURN_TTL_SECONDS = 30 * 60
+_HOOK_RUNTIME_LOCK = threading.Lock()
 _PENDING_HOOK_TASKS: set[asyncio.Task[Any]] = set()
 
 
@@ -31,13 +33,18 @@ def _normalize_platform_value(raw: Any) -> str:
     return str(getattr(raw, "value", raw) or "").strip().lower()
 
 
-_SHARED_STATE_SLOTS_KEY = "_hermes_feishu_card2_turn_registry_states"
+_RUNTIME_STATE_MODULE = "_hermes_feishu_card2_runtime_state"
 
 
 def _get_shared_global_state() -> dict[str, Any]:
-    states = sys.__dict__.setdefault(_SHARED_STATE_SLOTS_KEY, {})
-    slot_key = (__package__ or __name__, str(Path(__file__).resolve()))
-    return states.setdefault(slot_key, {})
+    with _HOOK_RUNTIME_LOCK:
+        bridge = sys.modules.setdefault(_RUNTIME_STATE_MODULE, types.ModuleType(_RUNTIME_STATE_MODULE))
+        states = getattr(bridge, "turn_registry_states", None)
+        if not isinstance(states, dict):
+            states = {}
+            bridge.turn_registry_states = states  # type: ignore[attr-defined]
+        slot_key = (__package__ or __name__, str(Path(__file__).resolve()))
+        return states.setdefault(slot_key, {})
 
 
 class TurnContextRegistry:
@@ -333,10 +340,16 @@ class TurnContextRegistry:
             return None
 
     def _track_child_session_locked(self, child_id: str, session: Optional[Any]) -> None:
-        self._active_child_sessions[child_id] = (session, time.monotonic())
+        now = time.monotonic()
+        self._active_child_sessions[child_id] = (session, now)
         if len(self._active_child_sessions) > 512:
-            oldest_key = min(self._active_child_sessions, key=lambda k: self._active_child_sessions[k][1])
-            self._active_child_sessions.pop(oldest_key, None)
+            # First evict expired child sessions before touching potentially active ones.
+            expired = [k for k, (_s, ts) in self._active_child_sessions.items() if now - ts > self._ttl_seconds]
+            for k in expired:
+                self._active_child_sessions.pop(k, None)
+            if len(self._active_child_sessions) > 512:
+                oldest_key = min(self._active_child_sessions, key=lambda k: self._active_child_sessions[k][1])
+                self._active_child_sessions.pop(oldest_key, None)
 
     def _is_isolated_child_event(self, kwargs: dict[str, Any]) -> bool:
         """Return True if a lifecycle hook belongs to a tracked child/grandchild subagent."""
@@ -612,7 +625,8 @@ class TurnContextRegistry:
 
 
 def _on_scheduled_task_done(task: asyncio.Task[Any]) -> None:
-    _PENDING_HOOK_TASKS.discard(task)
+    with _HOOK_RUNTIME_LOCK:
+        _PENDING_HOOK_TASKS.discard(task)
     if task.cancelled():
         return
     try:
@@ -666,7 +680,8 @@ def _schedule_on_session_loop(session: Any, coro: Any) -> None:
     try:
         if running is loop:
             task = loop.create_task(coro)
-            _PENDING_HOOK_TASKS.add(task)
+            with _HOOK_RUNTIME_LOCK:
+                _PENDING_HOOK_TASKS.add(task)
             task.add_done_callback(_on_scheduled_task_done)
         else:
             fut = asyncio.run_coroutine_threadsafe(coro, loop)
@@ -685,11 +700,12 @@ def _log_hook_failure(label: str, exc: BaseException) -> None:
     summarized in the next emitted line."""
     key = f"{label}:{type(exc).__name__}"
     now = time.monotonic()
-    last, suppressed = _HOOK_WARN_STATE.get(key, (0.0, 0))
-    if last and now - last < _HOOK_WARN_WINDOW_S:
-        _HOOK_WARN_STATE[key] = (last, suppressed + 1)
-        return
-    _HOOK_WARN_STATE[key] = (now, 0)
+    with _HOOK_RUNTIME_LOCK:
+        last, suppressed = _HOOK_WARN_STATE.get(key, (0.0, 0))
+        if last and now - last < _HOOK_WARN_WINDOW_S:
+            _HOOK_WARN_STATE[key] = (last, suppressed + 1)
+            return
+        _HOOK_WARN_STATE[key] = (now, 0)
     suffix = f" (+{suppressed} suppressed)" if suppressed else ""
     msg = (str(exc) or "").replace("\n", " ")[:160]
     logger.warning("[feishu_card2] %s: %s: %s%s", label, type(exc).__name__, msg, suffix)

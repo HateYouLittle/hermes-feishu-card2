@@ -51,14 +51,18 @@ def _field(obj: Any, key: str, default: Any = None) -> Any:
     return getattr(obj, key, default)
 
 
+_MAX_JSON_PARSE_CHARS = 2 * 1024 * 1024
+_MAX_MERGE_FORWARD_ITEMS = 2000
+
+
 def _parse_json_dict(raw_content: str) -> dict[str, Any]:
     if isinstance(raw_content, dict):
         return raw_content
-    if not raw_content:
+    if not raw_content or (isinstance(raw_content, str) and len(raw_content) > _MAX_JSON_PARSE_CHARS):
         return {}
     try:
         loaded = json.loads(raw_content)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, RecursionError):
         return {}
     return loaded if isinstance(loaded, dict) else {}
 
@@ -533,8 +537,9 @@ def _call_post_parser(
     if lang is not None:
         try:
             return post_parser(raw_content, lang=lang)
-        except TypeError:
-            pass
+        except TypeError as exc:
+            if "lang" not in str(exc):
+                raise
     return post_parser(raw_content)
 
 
@@ -564,8 +569,8 @@ def _extract_child_text(
 
     if msg_type == "text":
         try:
-            loaded = json.loads(raw_content) if raw_content else {}
-        except (TypeError, ValueError):
+            loaded = json.loads(raw_content) if (raw_content and len(raw_content) <= _MAX_JSON_PARSE_CHARS) else {}
+        except (TypeError, ValueError, RecursionError):
             loaded = None
         if isinstance(loaded, dict):
             raw_text = str(loaded.get("text") or "")
@@ -1010,10 +1015,16 @@ def expand_merge_forward_items(
         return empty
 
     children_by_parent: dict[str, list[Any]] = {}
-    for item in items:
+    seen_edges: set[tuple[str, str]] = set()
+    for item in list(items)[:_MAX_MERGE_FORWARD_ITEMS]:
         parent_id = str(_field(item, "upper_message_id") or "").strip()
         item_id = str(_field(item, "message_id") or "").strip()
         if parent_id and parent_id != item_id:
+            if item_id:
+                edge = (parent_id, item_id)
+                if edge in seen_edges:
+                    continue
+                seen_edges.add(edge)
             children_by_parent.setdefault(parent_id, []).append(item)
 
     if root_message_id not in children_by_parent:
