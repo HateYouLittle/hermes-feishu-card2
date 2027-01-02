@@ -299,7 +299,10 @@ class TestP0CrossThreadStopAndSubagentAnchor(unittest.IsolatedAsyncioTestCase):
         adapter._main_loop = asyncio.get_running_loop()
         adapter.remember_chat_type("oc_grp", "group")
         adapter.remember_message_sender("om_user_alice", "ou_alice")
-        adapter.handle_message = AsyncMock()
+        async def _host_stop(evt):  # the host closes the card of an accepted /stop through this hook
+            await adapter.interrupt_session_activity("", evt.source.chat_id)
+
+        adapter.handle_message = AsyncMock(side_effect=_host_stop)
 
         await adapter.send_stream_frame("Alice's task running...", finalize=False, chat_id="oc_grp", reply_to="om_user_alice")
         sess = adapter._stream_manager._sessions[("oc_grp", "")]

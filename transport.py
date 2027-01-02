@@ -7,6 +7,7 @@ the plugin package for manifest validation or config checks remains lightweight.
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import http
 import inspect
 import io
@@ -133,6 +134,7 @@ def _build_isolated_ws_client(
     auto_reconnect: bool = True,
     endpoint_timeout: tuple[float, float] = DEFAULT_WS_ENDPOINT_TIMEOUT,
     stop_event: Optional[threading.Event] = None,
+    on_connection_change: Optional[Callable[[bool], None]] = None,
 ) -> Any:
     """Create a per-instance ``lark.ws.Client`` subclass with isolated loop and HTTP timeout.
 
@@ -222,6 +224,18 @@ def _build_isolated_ws_client(
             ev = self._fatal_event
             if ev is not None and not ev.is_set():
                 ev.set()
+
+        def _report_connection(self, connected: bool) -> None:
+            if on_connection_change is not None and not self._is_stopping():
+                on_connection_change(connected)
+
+        async def _reconnect(self) -> None:
+            # Wrapped here instead of using the SDK's on_reconnecting/on_reconnected hooks, which
+            # not every supported lark-oapi release has.
+            self._report_connection(False)
+            await super()._reconnect()
+            if self._conn is not None:
+                self._report_connection(True)
 
         async def _idle_forever(self) -> None:
             ev = self._fatal_event
@@ -1077,6 +1091,7 @@ class FeishuTransport:
         on_card_action: Optional[Callable[[Any], Any]] = None,
         *,
         on_ws_exit: Optional[Callable[[Optional[BaseException]], Any]] = None,
+        on_connection_change: Optional[Callable[[bool], None]] = None,
     ) -> None:
         """Start lark_oapi WebSocket client in a dedicated background daemon thread."""
         with self._lock:
@@ -1129,6 +1144,20 @@ class FeishuTransport:
                 return
             stop_event = threading.Event()
             self._ws_stop_event = stop_event
+
+            def _notify_connection_change(connected: bool) -> None:
+                if on_connection_change is None or stop_event.is_set():
+                    return
+
+                def _deliver() -> None:
+                    if not stop_event.is_set():
+                        on_connection_change(connected)
+
+                try:
+                    main_loop.call_soon_threadsafe(_deliver)
+                except RuntimeError:  # main loop already closed
+                    pass
+
             ws_client = _build_isolated_ws_client(
                 lark,
                 app_id=self.app_id,
@@ -1138,6 +1167,7 @@ class FeishuTransport:
                 domain=domain_url,
                 auto_reconnect=True,
                 stop_event=stop_event,
+                on_connection_change=_notify_connection_change,
             )
             self._ws_client = ws_client
 
@@ -1190,7 +1220,14 @@ class FeishuTransport:
                         except Exception as cb_exc:
                             logger.debug("Failed dispatching on_ws_exit callback: %s", cb_exc)
 
-            thread = threading.Thread(target=_run_ws, name=f"feishu-card2-ws-{self.app_id[:8]}", daemon=True)
+            # A new thread starts with an empty context: carry over the caller's, which holds the
+            # profile's HERMES_HOME and secret scope under a multiplexed gateway.
+            thread = threading.Thread(
+                target=contextvars.copy_context().run,
+                args=(_run_ws,),
+                name=f"feishu-card2-ws-{self.app_id[:8]}",
+                daemon=True,
+            )
             self._ws_thread = thread
             thread.start()
 

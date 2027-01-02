@@ -129,6 +129,80 @@ _SEND_UUID_REUSE_WINDOW_S = 180.0
 _SEND_UUID_CACHE_MAX = 512
 # How many other known in-topic messages to try when a reply anchor was recalled.
 _MAX_ANCHOR_FALLBACKS = 3
+# The card itself was refused: a retry is useless, and anything simpler loses its buttons and fields.
+_CARD_REJECTED_KINDS = frozenset({"bad_format", "too_long", "unknown"})
+# How long a message waits for earlier ones of its conversation (attachments still downloading) before it is
+# handed to the host anyway, so a stuck download can never wedge a chat.
+_INBOUND_ORDER_WAIT_S = 60.0
+# Plain-word answers core accepts to a blocking approval (its English and Chinese lists). Only used to let
+# them skip the inbound queue, so a false positive merely delivers a short message early.
+_BARE_APPROVAL_REPLIES = frozenset(
+    "approve|yes|ok|okay|confirm|y|deny|no|reject|cancel|n|always|approve always|always approve|session|"
+    "approve session|session approve|批准|是|好|确认|同意|可以|拒绝|否|不|取消|不行|👍|👎".split("|")
+)
+# How long the unsent tail of a partly delivered split reply is kept for a resume. Core retries inline within
+# seconds and its delivery ledger within minutes; the cap bounds memory held by replies nobody asks for again.
+_PARTIAL_DELIVERY_TTL_S = 3600.0
+_PARTIAL_DELIVERY_MAX = 32
+# Tail-only retries inside send() itself, for callers (cron delivery, notices) with no resume of their own.
+_PARTIAL_INLINE_RETRY_DELAYS = (1.0, 2.0)
+# Leads every "Recovered reply" marker core's delivery ledger prepends when it re-sends a final reply.
+_LEDGER_MARKER_HEAD = "\u267b\ufe0f"
+
+
+@dataclasses.dataclass
+class _OutboundPart:
+    """One not-yet-delivered message of a split reply."""
+
+    content: str
+    plain: str
+    msg_type: str = "interactive"
+    # False for prompts that are useless without their controls: report a rejected card instead.
+    degradable: bool = True
+    # (reply_to, thread_id, reply_in_thread); None derives it from the delivery's own routing.
+    route: Optional[tuple[Optional[str], Optional[str], bool]] = None
+
+
+@dataclasses.dataclass
+class _SplitDelivery:
+    """A reply being delivered part by part; kept after a partial failure so only the tail is re-sent."""
+
+    chat_id: str
+    content: str
+    parts: list[_OutboundPart]
+    reply_to: Optional[str]
+    thread_id: Optional[str]
+    sent_ids: list[str] = dataclasses.field(default_factory=list)
+    # The failed part certainly never arrived, so an immediate re-send cannot duplicate it.
+    certain: bool = False
+    expires_at: float = 0.0
+    notify: bool = False  # final answer: owes the completion notice once every part is out
+
+
+def _certainly_undelivered(code: int = 0, exc: Optional[BaseException] = None, msg: str = "") -> bool:
+    """True only when Feishu cannot have created the message: an explicit refusal, or no connection."""
+    if exc is not None:
+        return bool({cls.__name__ for cls in type(exc).__mro__} & _NEVER_SENT_ERRORS)
+    if code <= 0 or 500 <= code < 600:
+        return False
+    lowered = str(msg or "").lower()
+    if any(tok in lowered for tok in ("timeout", "timed out", "server error", "internal error")):
+        return False
+    return True
+
+
+def _mark_certainty(
+    result: SendResult, *, code: int = 0, exc: Optional[BaseException] = None, msg: str = ""
+) -> SendResult:
+    result.raw_response = {"certain": _certainly_undelivered(code, exc, msg)}
+    return result
+
+
+def _name_rate_limit(error: str, error_kind: Optional[str]) -> str:
+    """Core recognises a rate limit by its wording; Feishu says "frequency limit", which it does not."""
+    if error_kind == "rate_limited" and "rate limit" not in error.lower():
+        return f"rate limit: {error}"
+    return error
 
 
 def _classify_feishu_send_error(
@@ -217,7 +291,7 @@ def _make_send_error_result(
             error = f"Feishu error {code}: {msg}"
     return _make_send_result(
         success=False,
-        error=error,
+        error=_name_rate_limit(error, err_kind),
         error_kind=err_kind,
         retryable=retryable,
     )
@@ -264,7 +338,9 @@ def _resolve_inbound_thread_id(message: Any, *, is_group: bool) -> Optional[str]
     has_thread_attr = hasattr(message, "thread_id")
 
     if native_thread_id:
-        return root_id or native_thread_id
+        # Only ``om_`` ids leave this adapter: a topic's first post has no root, so it names the topic itself.
+        message_id = str(getattr(message, "message_id", "") or "").strip()
+        return next((i for i in (root_id, message_id) if i and i.startswith("om_")), None)
     if has_thread_attr:
         return None
     if not is_group and parent_id:
@@ -1248,19 +1324,29 @@ class FeishuCard2Adapter(BasePlatformAdapter):
                 logger.warning(
                     "[feishu_card2] Bot identity probe returned no open_id; will re-probe on group inbound"
                 )
+            self._ws_down = False
             try:
                 self.transport.start_ws(
                     self._main_loop,
                     self._on_ws_message,
                     self._on_card_action,
                     on_ws_exit=self._on_ws_unexpected_exit,
+                    on_connection_change=self._on_ws_connection_change,
                 )
             except TypeError:
-                self.transport.start_ws(
-                    self._main_loop,
-                    self._on_ws_message,
-                    self._on_card_action,
-                )
+                try:
+                    self.transport.start_ws(
+                        self._main_loop,
+                        self._on_ws_message,
+                        self._on_card_action,
+                        on_ws_exit=self._on_ws_unexpected_exit,
+                    )
+                except TypeError:
+                    self.transport.start_ws(
+                        self._main_loop,
+                        self._on_ws_message,
+                        self._on_card_action,
+                    )
             wire_handlers = getattr(self, "_wire_plugin_handlers", None)
             if callable(wire_handlers):
                 try:
@@ -1308,6 +1394,28 @@ class FeishuCard2Adapter(BasePlatformAdapter):
             self._bot_name = str(bot_info.get("app_name") or "")
             self._bot_probe_backoff = 0.0
             logger.info("[feishu_card2] Bot identity resolved on re-probe: %s", self._bot_open_id)
+
+    DEGRADED_STATUS_CODE = "feishu_ws_reconnecting"
+    DEGRADED_STATUS_MESSAGE = "Feishu long connection is down; messages are not received until it reconnects"
+
+    @property
+    def send_path_degraded(self) -> bool:
+        """True while the long connection is down; the host then publishes ``retrying``, not ``connected``."""
+        return getattr(self, "_ws_down", False)
+
+    def _on_ws_connection_change(self, connected: bool) -> None:
+        self._ws_down = not connected
+        if not self._running:
+            return
+        if connected:
+            mark_connected = getattr(self, "_mark_connected", None)
+            if callable(mark_connected):
+                mark_connected()
+        else:
+            logger.warning("[feishu_card2] WebSocket connection lost; reconnecting")
+            mark_degraded = getattr(self, "_mark_degraded", None)
+            if callable(mark_degraded):
+                mark_degraded()
 
     async def _on_ws_unexpected_exit(self, exc: Optional[BaseException] = None) -> None:
         """Report unexpected WebSocket thread termination so GatewayRunner can reconnect."""
@@ -1468,6 +1576,12 @@ class FeishuCard2Adapter(BasePlatformAdapter):
 
         meta = metadata or {}
         thread_id = self.lookup_thread_for_reply(reply_to, meta.get("thread_id"))
+        original_content = str(content or "")
+
+        # Core's delivery ledger re-sends a failed final whole, behind a "Recovered reply" marker.
+        unfinished = self._take_redelivered_partial(chat_id, original_content, thread_id)
+        if unfinished is not None:
+            return await self._deliver_parts(unfinished)
 
         # Hermes runtime footer: gateway.core wraps non-streamed final replies as a
         # ``FooteredReply`` (a ``str`` subclass carrying ``.runtime_footer``). Duck-typed on
@@ -1497,13 +1611,9 @@ class FeishuCard2Adapter(BasePlatformAdapter):
                 prepare_markdown=False,
                 width_mode=getattr(self.behavior_settings, "card_width_mode", "fill"),
             )
-            return await self._send_one_card_or_text(
-                chat_id=chat_id,
-                card_json=json.dumps(card, ensure_ascii=False),
-                plain_fallback=footer_text,
-                reply_to=reply_to,
-                reply_in_thread=bool(thread_id),
-                thread_id=thread_id,
+            part = _OutboundPart(json.dumps(card, ensure_ascii=False), footer_text)
+            return await self._deliver_parts(
+                _SplitDelivery(chat_id, original_content, [part], reply_to, thread_id)
             )
 
         # Pre-flag Hermes cores send the runtime footer as a plain trailing message.
@@ -1557,15 +1667,14 @@ class FeishuCard2Adapter(BasePlatformAdapter):
                 return SendResult(success=True, message_id=virtual_id)
         if (
             not isinstance(explicit_card, str)
+            # Command replies ("⛔ /stop is admin-only…") are notify sends the user must see.
+            and not meta.get("notify")
             and self._stream_manager.has_active_session(chat_id, thread_id=thread_id)
             and _is_progress_overlay_block(
                 content or "",
-                allow_bare_code_blocks=(
-                    not meta.get("notify")
-                    and self._stream_manager.has_active_terminal_session(
-                        chat_id,
-                        thread_id=thread_id,
-                    )
+                allow_bare_code_blocks=self._stream_manager.has_active_terminal_session(
+                    chat_id,
+                    thread_id=thread_id,
                 ),
             )
         ):
@@ -1613,13 +1722,9 @@ class FeishuCard2Adapter(BasePlatformAdapter):
                     message_id="" if adopted_id == "__adopted__" else adopted_id,
                 )
         if isinstance(explicit_card, str):
-            return await self._send_one_card_or_text(
-                chat_id=chat_id,
-                card_json=explicit_card,
-                plain_fallback=content or "",
-                reply_to=reply_to,
-                reply_in_thread=bool(thread_id),
-                thread_id=thread_id,
+            part = _OutboundPart(explicit_card, content or "", degradable=not meta.get("_card_required"))
+            return await self._deliver_parts(
+                _SplitDelivery(chat_id, original_content, [part], reply_to, thread_id)
             )
 
         if not reply_to and not meta.get("_interim_send") and not meta.get("_skip_subagent_anchor"):
@@ -1653,8 +1758,7 @@ class FeishuCard2Adapter(BasePlatformAdapter):
             size_fn=measure_cardkit_create_bytes,
             render_fn=lambda s: prepare_card_markdown(s, escape_tags=True),
         )
-        sent_msg_ids: list[str] = []
-        last_raw: Any = None
+        parts: list[_OutboundPart] = []
         for idx, chunk in enumerate(chunks):
             title = (
                 t("static_cont_title", lang, idx=idx + 1, total=len(chunks))
@@ -1670,45 +1774,155 @@ class FeishuCard2Adapter(BasePlatformAdapter):
                 prepare_markdown=False,
                 width_mode=getattr(self.behavior_settings, "card_width_mode", "fill"),
             )
-            card_json = json.dumps(card, ensure_ascii=False)
-            if idx == 0:
-                chunk_reply_to = reply_to
-            elif thread_id and not _is_valid_message_id(thread_id):
-                chunk_reply_to = sent_msg_ids[0] if sent_msg_ids else reply_to
+            parts.append(_OutboundPart(json.dumps(card, ensure_ascii=False), chunk))
+        delivery = _SplitDelivery(chat_id, original_content, parts, reply_to, thread_id)
+        delivery.notify = bool(meta.get("notify"))
+        return await self._deliver_parts(delivery)
+
+    async def _deliver_parts(
+        self, delivery: _SplitDelivery, *, retry_delays: tuple[float, ...] | None = None
+    ) -> SendResult:
+        """Send the remaining parts in order; a failure after visible output reports ``partial_overflow``."""
+        last_raw: Any = None
+        delays = list(_PARTIAL_INLINE_RETRY_DELAYS if retry_delays is None else retry_delays)
+        while delivery.parts:
+            part = delivery.parts[0]
+            if part.route is not None:
+                reply_to, thread_id, reply_in_thread = part.route
             else:
-                chunk_reply_to = None
-            res = await self._send_one_card_or_text(
-                chat_id=chat_id,
-                card_json=card_json,
-                plain_fallback=chunk,
-                reply_to=chunk_reply_to,
-                reply_in_thread=bool(thread_id),
-                thread_id=thread_id,
-            )
+                thread_id = delivery.thread_id
+                if not delivery.sent_ids:
+                    reply_to = delivery.reply_to
+                elif thread_id and not _is_valid_message_id(thread_id):
+                    reply_to = delivery.sent_ids[0]
+                else:
+                    reply_to = None
+                reply_in_thread = bool(thread_id)
+            res = await self._send_part(delivery.chat_id, part, reply_to, thread_id, reply_in_thread)
             if not res.success:
-                if sent_msg_ids:
-                    return _make_send_result(
-                        success=False,
-                        error=res.error,
-                        message_id=sent_msg_ids[-1],
-                        raw_response=res.raw_response,
-                        error_kind=getattr(res, "error_kind", None),
-                        retryable=False,
-                        continuation_message_ids=tuple(sent_msg_ids[:-1]),
-                    )
-                return res
-            if res.message_id:
-                sent_msg_ids.append(res.message_id)
+                raw = res.raw_response if isinstance(res.raw_response, dict) else {}
+                if raw.get("undelivered_parts"):
+                    # The simplified re-split of this part got partly through: only its tail remains.
+                    delivery.parts[:1] = raw["undelivered_parts"]
+                    delivery.sent_ids.extend(x for x in raw.get("delivered_ids", ()) if x)
+                throttled = getattr(res, "error_kind", None) in {"rate_limited", "transient"}
+                if delivery.sent_ids and delays and throttled and raw.get("certain"):
+                    await asyncio.sleep(delays.pop(0))
+                    continue
+                return self._partial_send_result(delivery, res)
+            ids = (*getattr(res, "continuation_message_ids", ()), res.message_id)
+            delivery.sent_ids.extend(x for x in ids if x)
+            delivery.parts.pop(0)
             last_raw = res.raw_response
 
-        last_msg_id = sent_msg_ids[-1] if sent_msg_ids else ""
-        cont_ids = tuple(sent_msg_ids[:-1]) if len(sent_msg_ids) > 1 else ()
+        if delivery.notify:
+            self._stream_manager.notify_after_final_send(
+                delivery.chat_id, thread_id=delivery.thread_id, reply_to=delivery.reply_to
+            )
         return _make_send_result(
             success=True,
-            message_id=last_msg_id,
+            message_id=delivery.sent_ids[-1] if delivery.sent_ids else "",
             raw_response=last_raw,
-            continuation_message_ids=cont_ids,
+            continuation_message_ids=tuple(delivery.sent_ids[:-1]),
         )
+
+    async def _send_part(
+        self,
+        chat_id: str,
+        part: _OutboundPart,
+        reply_to: Optional[str],
+        thread_id: Optional[str],
+        reply_in_thread: bool,
+    ) -> SendResult:
+        if part.msg_type == "interactive":
+            return await self._send_one_card_or_text(
+                chat_id=chat_id,
+                card_json=part.content,
+                plain_fallback=part.plain,
+                reply_to=reply_to,
+                reply_in_thread=reply_in_thread,
+                thread_id=thread_id,
+                allow_degrade=part.degradable,
+            )
+        try:
+            res = await self._dispatch_outbound(
+                chat_id=chat_id,
+                msg_type=part.msg_type,
+                content=part.content,
+                reply_to=reply_to,
+                reply_in_thread=reply_in_thread,
+                thread_id=thread_id,
+            )
+        except Exception as exc:
+            logger.warning("[feishu_card2] Outbound message send error (chat=%s): %s", chat_id, exc)
+            return _mark_certainty(_make_send_error_result(exc=exc), exc=exc)
+        if not res.ok:
+            return _mark_certainty(_make_send_error_result(code=res.code, msg=res.msg), code=res.code, msg=res.msg)
+        return SendResult(success=True, message_id=str(res.data.get("message_id") or ""), raw_response=res.data)
+
+    def _partial_send_result(self, delivery: _SplitDelivery, failed: SendResult) -> SendResult:
+        raw = failed.raw_response if isinstance(failed.raw_response, dict) else {}
+        if not delivery.sent_ids:
+            return failed  # nothing is visible yet: re-sending the whole reply is safe
+        delivery.certain = bool(raw.get("certain"))
+        delivery.expires_at = time.monotonic() + _PARTIAL_DELIVERY_TTL_S
+        key = uuid.uuid4().hex
+        store = self._partial_store()
+        store[key] = delivery
+        while len(store) > _PARTIAL_DELIVERY_MAX:
+            store.popitem(last=False)
+        error_kind = getattr(failed, "error_kind", None)
+        return _make_send_result(
+            success=False,
+            error=failed.error,
+            message_id=delivery.sent_ids[-1],
+            raw_response={
+                "partial_overflow": True,
+                "fc2_resume": key,
+                "delivered_ids": list(delivery.sent_ids),
+                "remainder_code": raw.get("remainder_code"),
+            },
+            error_kind=error_kind,
+            retryable=delivery.certain and error_kind in {"rate_limited", "transient"},
+            continuation_message_ids=tuple(delivery.sent_ids[:-1]),
+        )
+
+    def _partial_store(self) -> OrderedDict[str, _SplitDelivery]:
+        store = getattr(self, "_partial_deliveries", None)
+        if store is None:
+            store = self._partial_deliveries = OrderedDict()
+        now = time.monotonic()
+        for key in [k for k, d in store.items() if d.expires_at <= now]:
+            del store[key]
+        return store
+
+    def _take_redelivered_partial(
+        self, chat_id: str, content: str, thread_id: Optional[str]
+    ) -> Optional[_SplitDelivery]:
+        """The unfinished delivery a ledger redelivery (marker + the same content) is asking for."""
+        if not content.startswith(_LEDGER_MARKER_HEAD):
+            return None
+        store = self._partial_store()
+        for key, delivery in list(store.items()):
+            if delivery.chat_id != chat_id or not content.endswith("\n\n" + delivery.content):
+                continue
+            if (thread_id or None) != (delivery.thread_id or None):
+                continue
+            return store.pop(key)
+        return None
+
+    async def _resume_partial_send(
+        self, chat_id: str, result: SendResult, *, reply_to: Optional[str], metadata: Any
+    ) -> Optional[SendResult]:
+        """Core ``_send_with_retry`` hook: send only what a partial ``send()`` could not deliver."""
+        raw = result.raw_response if isinstance(result.raw_response, dict) else {}
+        store = self._partial_store()
+        key = raw.get("fc2_resume")
+        delivery = store.get(key) if key else None
+        if delivery is None or not delivery.certain:
+            return None
+        del store[key]
+        return await self._deliver_parts(delivery, retry_delays=())  # core owns the backoff here
 
     async def edit_message(
         self,
@@ -1910,6 +2124,7 @@ class FeishuCard2Adapter(BasePlatformAdapter):
         reply_to: Optional[str],
         reply_in_thread: bool,
         thread_id: Optional[str] = None,
+        allow_degrade: bool = True,
     ) -> SendResult:
         effective_reply_to = reply_to
         effective_thread_id = thread_id
@@ -1988,7 +2203,7 @@ class FeishuCard2Adapter(BasePlatformAdapter):
                         )
                     if not res.ok:
                         err_kind, _retryable = _classify_feishu_send_error(res.code, res.msg)
-                if not res.ok and err_kind in {"bad_format", "too_long", "unknown"}:
+                if not res.ok and allow_degrade and err_kind in _CARD_REJECTED_KINDS:
                     logger.warning(
                         "[feishu_card2] Interactive card send failed (code=%s msg=%s), trying simplified card",
                         res.code,
@@ -2009,25 +2224,27 @@ class FeishuCard2Adapter(BasePlatformAdapter):
                             size_fn=measure_cardkit_create_bytes,
                             render_fn=lambda s: s,
                         )
+                        def _sub_card(md: str) -> str:
+                            card = build_static_card(md, summary=md[:60], prepare_markdown=False, width_mode=width_mode)
+                            return json.dumps(card, ensure_ascii=False)
+
                         sub_ids: list[str] = []
+                        sub_exc: Optional[Exception] = None
                         for sub in sub_chunks:
-                            sub_json = json.dumps(
-                                build_static_card(
-                                    sub,
-                                    summary=sub[:60],
-                                    prepare_markdown=False,
-                                    width_mode=width_mode,
-                                ),
-                                ensure_ascii=False,
-                            )
-                            res = await self._dispatch_outbound(
-                                chat_id=chat_id,
-                                msg_type="interactive",
-                                content=sub_json,
-                                reply_to=effective_reply_to,
-                                reply_in_thread=effective_reply_in_thread,
-                                thread_id=effective_thread_id,
-                            )
+                            try:
+                                res = await self._dispatch_outbound(
+                                    chat_id=chat_id,
+                                    msg_type="interactive",
+                                    content=_sub_card(sub),
+                                    reply_to=effective_reply_to,
+                                    reply_in_thread=effective_reply_in_thread,
+                                    thread_id=effective_thread_id,
+                                )
+                            except Exception as exc:
+                                if not sub_ids:
+                                    raise
+                                sub_exc = exc
+                                break
                             if not res.ok:
                                 break
                             sub_ids.append(str(res.data.get("message_id") or ""))
@@ -2042,43 +2259,78 @@ class FeishuCard2Adapter(BasePlatformAdapter):
                                     effective_reply_in_thread = False
                             elif not effective_reply_to:
                                 effective_reply_in_thread = False
-                        if sub_ids and not res.ok:
+                        if sub_ids and (sub_exc is not None or not res.ok):
                             # Partial delivery: never re-send already-delivered sub-chunks.
                             delivered_count = len(sub_ids)
-                            remainder = "\n\n".join(sub_chunks[delivered_count:])
-                            rem_res = await self._dispatch_outbound(
-                                chat_id=chat_id,
-                                msg_type="text",
-                                content=json.dumps({"text": remainder}, ensure_ascii=False),
-                                reply_to=(sub_ids[0] if _is_valid_message_id(sub_ids[0]) else effective_reply_to),
-                                reply_in_thread=effective_reply_in_thread,
-                                thread_id=effective_thread_id,
-                            )
-                            last_id = str((rem_res.data or {}).get("message_id") or "") if rem_res.ok else sub_ids[-1]
                             prior_ids = tuple(x for x in sub_ids[:-1] if x)
-                            if rem_res.ok:
+                            fail_exc: Optional[Exception] = sub_exc
+                            fail_code, fail_msg = (0, str(sub_exc)) if sub_exc is not None else (res.code, res.msg)
+                            err_kind, _ = _classify_feishu_send_error(fail_code, fail_msg, exc=fail_exc)
+                            route = (effective_reply_to, effective_thread_id, effective_reply_in_thread)
+                            undelivered = [
+                                _OutboundPart(_sub_card(md), md, route=route)
+                                for md in sub_chunks[delivered_count:]
+                            ]
+                            rem_res = None
+                            # A throttled or unreachable API would refuse the text too: leave the tail to a resume.
+                            if err_kind not in {"rate_limited", "transient"}:
+                                remainder = "\n\n".join(sub_chunks[delivered_count:])
+                                rem_payload = json.dumps({"text": remainder}, ensure_ascii=False)
+                                rem_reply_to = sub_ids[0] if _is_valid_message_id(sub_ids[0]) else effective_reply_to
+                                undelivered = [
+                                    _OutboundPart(
+                                        rem_payload,
+                                        remainder,
+                                        msg_type="text",
+                                        route=(rem_reply_to, effective_thread_id, effective_reply_in_thread),
+                                    )
+                                ]
+                                try:
+                                    rem_res = await self._dispatch_outbound(
+                                        chat_id=chat_id,
+                                        msg_type="text",
+                                        content=rem_payload,
+                                        reply_to=rem_reply_to,
+                                        reply_in_thread=effective_reply_in_thread,
+                                        thread_id=effective_thread_id,
+                                    )
+                                    fail_exc, fail_code, fail_msg = None, rem_res.code, rem_res.msg
+                                except Exception as exc:
+                                    fail_exc, fail_code, fail_msg = exc, 0, str(exc)
+                                err_kind, _ = _classify_feishu_send_error(fail_code, fail_msg, exc=fail_exc)
+                            if rem_res is not None and rem_res.ok:
+                                last_id = str((rem_res.data or {}).get("message_id") or "")
                                 res = FeishuApiResult(ok=True, code=0, msg="partial_simplified", data={"message_id": last_id})
                                 simplified_cont_ids = prior_ids
                             else:
-                                # Surface an honest non-retryable failure carrying delivered IDs
+                                # Surface an honest failure carrying delivered IDs and the unsent tail
                                 # (never fake ok=True, never re-send delivered chunks as full text).
                                 logger.warning(
-                                    "[feishu_card2] Partial simplified delivery (chat=%s): delivered=%d/%d, remainder text failed code=%s msg=%s",
+                                    "[feishu_card2] Partial simplified delivery (chat=%s): delivered=%d/%d, remainder failed code=%s msg=%s",
                                     chat_id,
                                     delivered_count,
                                     len(sub_chunks),
-                                    rem_res.code,
-                                    rem_res.msg,
+                                    fail_code,
+                                    fail_msg,
                                 )
-                                simplified_cont_ids = prior_ids
-                                err_kind, _ = _classify_feishu_send_error(rem_res.code, rem_res.msg)
-                                return SendResult(
+                                certain = _certainly_undelivered(fail_code, fail_exc, fail_msg)
+                                error = (
+                                    f"partial delivery ({delivered_count}/{len(sub_chunks)}); "
+                                    f"remainder failed: code={fail_code} {fail_msg}"
+                                )
+                                return _make_send_result(
                                     success=False,
-                                    error=f"partial delivery ({delivered_count}/{len(sub_chunks)}); remainder failed: code={rem_res.code} {rem_res.msg}",
+                                    error=_name_rate_limit(error, err_kind),
                                     message_id=sub_ids[-1],
-                                    raw_response={"delivered_ids": sub_ids, "remainder_code": rem_res.code},
+                                    raw_response={
+                                        "partial_overflow": True,
+                                        "delivered_ids": sub_ids,
+                                        "remainder_code": fail_code,
+                                        "undelivered_parts": undelivered,
+                                        "certain": certain,
+                                    },
                                     error_kind=err_kind,
-                                    retryable=False,
+                                    retryable=certain and err_kind in {"rate_limited", "transient"},
                                     continuation_message_ids=prior_ids,
                                 )
                         elif sub_ids:
@@ -2098,9 +2350,9 @@ class FeishuCard2Adapter(BasePlatformAdapter):
                         )
         except Exception as exc:
             logger.warning("[feishu_card2] Outbound message send error (chat=%s): %s", chat_id, exc)
-            return _make_send_error_result(exc=exc)
+            return _mark_certainty(_make_send_error_result(exc=exc), exc=exc)
         if not res.ok:
-            return _make_send_error_result(code=res.code, msg=res.msg)
+            return _mark_certainty(_make_send_error_result(code=res.code, msg=res.msg), code=res.code, msg=res.msg)
         msg_id = str(res.data.get("message_id") or "")
         if msg_id and effective_thread_id:
             self.remember_message_thread(msg_id, effective_thread_id)
@@ -2341,15 +2593,22 @@ class FeishuCard2Adapter(BasePlatformAdapter):
         return False
 
     def _is_pending_clarify_reply(
-        self, *, chat_id: str, chat_type: str, sender_open_id: str, thread_id: Optional[str]
+        self,
+        *,
+        chat_id: str,
+        chat_type: str,
+        sender_open_id: str,
+        thread_id: Optional[str],
+        root_id: Optional[str] = None,
     ) -> bool:
-        """True when ``sender`` is the requester of an active clarify in ``chat_id``.
+        """True when ``sender`` is the requester of an active clarify in this chat and topic.
 
         Matches plugin-tracked clarify cards by ``(chat_id, requester_id)`` via public
-        ``get_pending(clarify_id)`` instead of deriving a ``session_key`` here: the mention gate
-        runs before forum thread canonicalization, so pre-auth ``thread_id`` is unreliable.
+        ``get_pending(clarify_id)``. The mention gate runs before forum thread canonicalization,
+        so instead of deriving a ``session_key`` here, the topic's ``om_`` id is read off the
+        pending entry's key and compared with ``thread_id`` or ``root_id``.
         """
-        del chat_type, thread_id  # intentionally unused: chat_id + requester_id identify the clarify
+        del chat_type
         cid_chat = str(chat_id or "").strip()
         sender = str(sender_open_id or "").strip()
         if not cid_chat or not sender:
@@ -2386,7 +2645,10 @@ class FeishuCard2Adapter(BasePlatformAdapter):
                     if isinstance(authority, dict)
                     else ""
                 )
-                if requester and requester == sender:
+                key_parts = str(getattr(pending, "session_key", "") or "").split(":")
+                topic = next((part for part in key_parts[4:] if part.startswith("om_")), None)
+                in_topic = topic in (thread_id, root_id) if topic else thread_id is None
+                if requester and requester == sender and in_topic:
                     return True
             if stale_ids:
                 with lock_ctx:
@@ -2401,7 +2663,53 @@ class FeishuCard2Adapter(BasePlatformAdapter):
             logger.debug("[feishu_card2] pending clarify lookup failed: %s", exc)
             return False
 
+    @staticmethod
+    def _inbound_lane_key(data: Any) -> tuple[str, str, str]:
+        """``(chat, topic, sender)`` from the raw event alone: no REST, usable before any gate."""
+        event_obj = getattr(data, "event", None)
+        message = getattr(event_obj, "message", None)
+        chat_id = str(getattr(message, "chat_id", "") or "")
+        # The native thread id is shared by a topic's root post and its replies.
+        topic = str(getattr(message, "thread_id", "") or "")
+        sender = ""
+        if not topic and str(getattr(message, "chat_type", "") or "").lower() not in {"p2p", "dm"}:
+            sender_id = getattr(getattr(event_obj, "sender", None), "sender_id", None)
+            sender = str(getattr(sender_id, "open_id", "") or "")
+        return chat_id, topic, sender
+
+    def _bypasses_inbound_order(self, event: MessageEvent, *, chat_type: str, sender_open_id: str) -> bool:
+        """Commands and answers to a blocked turn must not queue behind a download."""
+        text = (event.text or "").strip().lower()
+        if text.startswith("/") or text.rstrip(".!。！") in _BARE_APPROVAL_REPLIES:
+            return True
+        source = event.source
+        return self._is_pending_clarify_reply(
+            chat_id=source.chat_id, chat_type=chat_type, sender_open_id=sender_open_id, thread_id=source.thread_id
+        )
+
     async def _on_ws_message(self, data: Any) -> None:
+        # Claim the place in line before the first await: tasks start in arrival order.
+        lanes = getattr(self, "_inbound_lanes", None)
+        if lanes is None:
+            lanes = self._inbound_lanes = {}
+        key = self._inbound_lane_key(data)
+        lane = lanes.setdefault(key, [])
+        earlier = list(lane)
+        turn = asyncio.get_running_loop().create_future()
+        lane.append(turn)
+        try:
+            await self._process_ws_message(data, earlier, lane)
+        finally:
+            if not turn.done():
+                turn.set_result(None)
+            if turn in lane:
+                lane.remove(turn)
+            if not lane and lanes.get(key) is lane:
+                lanes.pop(key, None)
+
+    async def _process_ws_message(
+        self, data: Any, earlier: list[asyncio.Future], lane: Optional[list[asyncio.Future]] = None
+    ) -> None:
         event_obj = getattr(data, "event", None)
         if event_obj is None:
             return
@@ -2460,7 +2768,11 @@ class FeishuCard2Adapter(BasePlatformAdapter):
             if not self._bot_open_id and mentions:
                 await self._ensure_bot_identity()
             if not self._bot_mentioned(mentions) and not self._is_pending_clarify_reply(
-                chat_id=chat_id, chat_type=chat_type, sender_open_id=sender_open_id, thread_id=thread_id
+                chat_id=chat_id,
+                chat_type=chat_type,
+                sender_open_id=sender_open_id,
+                thread_id=thread_id,
+                root_id=str(getattr(message, "root_id", "") or "").strip() or None,
             ):
                 return
         if is_group and not self._allow_all_group_admitted(sender_open_id, chat_id):
@@ -2607,6 +2919,18 @@ class FeishuCard2Adapter(BasePlatformAdapter):
             reply_to_author_id=reply_to_author_id,
             reply_to_is_own_message=reply_to_is_own_message,
         )
+        if earlier and not self._bypasses_inbound_order(evt, chat_type=chat_type, sender_open_id=sender_open_id):
+            _done, stuck = await asyncio.wait(earlier, timeout=_INBOUND_ORDER_WAIT_S)
+            if stuck:
+                if lane is not None:
+                    for fut in stuck:
+                        if fut in lane:
+                            lane.remove(fut)
+                logger.warning(
+                    "[feishu_card2] Earlier message still processing after %.0fs; delivering msg=%s out of order",
+                    _INBOUND_ORDER_WAIT_S,
+                    message_id,
+                )
         await self.handle_message(evt)
 
     async def _fetch_quoted_message_context(
@@ -2957,6 +3281,7 @@ class FeishuCard2Adapter(BasePlatformAdapter):
             self.remember_chat_type(prompt.chat_id, meta.get("chat_type"))
         meta["card_json"] = json.dumps(card, ensure_ascii=False)
         meta["_skip_subagent_anchor"] = True
+        meta["_card_required"] = True
         return await self.send(prompt.chat_id, prompt.text or command, metadata=meta)
 
     async def send_clarify(
@@ -2985,12 +3310,19 @@ class FeishuCard2Adapter(BasePlatformAdapter):
         )
         meta["card_json"] = json.dumps(card, ensure_ascii=False)
         meta["_skip_subagent_anchor"] = True
+        # Without choices the question alone is answerable, so that card may degrade.
+        meta["_card_required"] = bool(choices)
         # Shared normalization (deduped (label, value) pairs, capped to the checker limit) so cached
         # indices match rendered clr_chk_<i> rows and dict labels are preserved for display answers.
         checker_choices: Optional[list[tuple[str, str]]] = None
         if multi_select and choices:
             checker_choices, _total = clarify_checker_entries(choices)
         res = await self.send(chat_id, question, metadata=meta)
+        if not res.success and choices and getattr(res, "error_kind", None) in _CARD_REJECTED_KINDS:
+            # Core's numbered-text prompt keeps the options answerable; tracking it here keeps the
+            # requester's reply exempt from the group @mention gate.
+            text_meta = {**(metadata or {}), "_skip_subagent_anchor": True, "_skip_adopt": True}
+            res = await super().send_clarify(chat_id, question, choices, clarify_id, session_key, metadata=text_meta)
         if res.success and res.message_id:
             self._action_router.remember_clarify(
                 clarify_id,
@@ -3066,6 +3398,7 @@ class FeishuCard2Adapter(BasePlatformAdapter):
             self.remember_chat_type(chat_id, meta.get("chat_type"))
         meta["card_json"] = json.dumps(card, ensure_ascii=False)
         meta["_skip_subagent_anchor"] = True
+        meta["_card_required"] = True
         res = await self.send(chat_id, picker_title, metadata=meta)
         if res.success:
             if res.message_id:
@@ -3108,6 +3441,7 @@ class FeishuCard2Adapter(BasePlatformAdapter):
             self.remember_chat_type(chat_id, meta.get("chat_type"))
         meta["card_json"] = json.dumps(card, ensure_ascii=False)
         meta["_skip_subagent_anchor"] = True
+        meta["_card_required"] = True
         res = await self.send(chat_id, resolved_title, metadata=meta)
         if res.success:
             if res.message_id:
@@ -3155,6 +3489,7 @@ class FeishuCard2Adapter(BasePlatformAdapter):
             self.remember_chat_type(chat_id, meta.get("chat_type"))
         meta["card_json"] = json.dumps(card, ensure_ascii=False)
         meta["_skip_subagent_anchor"] = True
+        meta["_card_required"] = True
         res = await self.send(chat_id, message or resolved_title, metadata=meta)
         if res.success:
             if res.message_id:
@@ -3198,6 +3533,7 @@ class FeishuCard2Adapter(BasePlatformAdapter):
             self.remember_chat_type(chat_id, meta.get("chat_type"))
         meta["card_json"] = json.dumps(card, ensure_ascii=False)
         meta["_skip_subagent_anchor"] = True
+        meta["_card_required"] = True
         res = await self.send(chat_id, t("vault_code_card_title", lang), metadata=meta)
         if res.success:
             if res.message_id:
@@ -3231,7 +3567,8 @@ class FeishuCard2Adapter(BasePlatformAdapter):
             self.remember_chat_type(chat_id, meta.get("chat_type"))
         meta["card_json"] = json.dumps(card, ensure_ascii=False)
         meta["_skip_subagent_anchor"] = True
-        res = await self.send(chat_id, prompt or t("update_prompt_card_title", lang), metadata=meta)
+        fallback = f"{prompt or t('update_prompt_card_title', lang)}\n\n{t('update_prompt_text_hint', lang)}"
+        res = await self.send(chat_id, fallback, metadata=meta)
         if not res.success:
             self._restore_active_update_prompt(prompt_id, chat_id, prev_prompt)
         return res

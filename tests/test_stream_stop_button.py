@@ -132,6 +132,11 @@ class TestStreamingStopButton(unittest.IsolatedAsyncioTestCase):
         adapter, calls = _make_adapter(show_stop_button=True)
         adapter._main_loop = asyncio.get_running_loop()
 
+        async def _host_stop(evt):  # the host closes the card of an accepted /stop through this hook
+            await adapter.interrupt_session_activity("", evt.source.chat_id)
+
+        adapter.handle_message.side_effect = _host_stop
+
         self.assertTrue(await adapter.send_stream_frame("Long running output", finalize=False, chat_id="oc_dm"))
         sess = adapter._stream_manager._sessions[("oc_dm", "")]
         self.assertEqual(sess.state, StreamState.STREAMING)
@@ -168,6 +173,85 @@ class TestStreamingStopButton(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(after.toast.type, "info")
         await asyncio.sleep(0.03)
         adapter.handle_message.assert_not_awaited()
+
+
+class TestStopOnCardWhoseTurnIsOver(unittest.IsolatedAsyncioTestCase):
+    """``/stop`` for a session with no running turn makes the host stop every run in the chat."""
+
+    async def _card(self, *, running: bool):
+        adapter, _calls = _make_adapter()
+        adapter._main_loop = asyncio.get_running_loop()
+        self.assertTrue(await adapter.send_stream_frame("output", finalize=False, chat_id="oc_dm"))
+        sess = adapter._stream_manager._sessions[("oc_dm", "")]
+        source = adapter._action_router._build_event_source(
+            chat_id="oc_dm", chat_type="dm", user_id="ou_owner", thread_id=None, message_id="m"
+        )
+        sess._owner_session_key = adapter._source_session_key(source)
+        sess.initiator_id = "ou_owner"
+        other = "agent:main:feishu_card2:group:oc_dm:ou_other"
+        adapter._active_sessions[sess._owner_session_key if running else other] = asyncio.Event()
+        return adapter, sess
+
+    async def _click(self, adapter):
+        resp = adapter._action_router.handle_action_sync(_stop_cb(clicker="ou_owner", chat_id="oc_dm"))
+        await asyncio.sleep(0.05)
+        return resp
+
+    async def test_leftover_card_is_closed_without_dispatching_stop(self) -> None:
+        adapter, sess = await self._card(running=False)
+        await self._click(adapter)
+        adapter.handle_message.assert_not_awaited()
+        self.assertEqual(sess.state, StreamState.CLOSED)
+
+    async def test_card_parked_for_its_final_answer_is_left_to_finish(self) -> None:
+        adapter, sess = await self._card(running=False)
+        adapter._stream_manager._pending_final_cards[("oc_dm", "")] = sess
+        await self._click(adapter)
+        adapter.handle_message.assert_not_awaited()
+        self.assertEqual(sess.state, StreamState.STREAMING)
+
+    async def test_running_turn_still_gets_stop(self) -> None:
+        adapter, _sess = await self._card(running=True)
+        await self._click(adapter)
+        adapter.handle_message.assert_awaited_once()
+
+    async def test_drained_turn_in_runner_running_agents_is_not_killed_as_leftover(self) -> None:
+        # Drained / session_authority turns may not be in adapter._active_sessions, but are in runner._running_agents.
+        adapter, sess = await self._card(running=False)
+        adapter.gateway_runner = types.SimpleNamespace(
+            _running_agents={sess._owner_session_key: object()},
+            _profile_name_for_source=lambda *_a, **_k: None,
+        )
+        await self._click(adapter)
+        adapter.handle_message.assert_awaited_once()
+
+    async def test_resumed_turn_matched_by_bound_session_id_is_not_killed_as_leftover(self) -> None:
+        adapter, sess = await self._card(running=False)
+        adapter._stream_manager._registry.bind_session_id("sid_resumed", sess)
+        adapter.gateway_runner = types.SimpleNamespace(
+            _running_agents={"agent:main:feishu_card2:resumed_key": types.SimpleNamespace(session_id="sid_resumed")},
+            _profile_name_for_source=lambda *_a, **_k: None,
+        )
+        await self._click(adapter)
+        adapter.handle_message.assert_awaited_once()
+
+    async def test_empty_active_sessions_without_runner_fails_open(self) -> None:
+        # Replacement delivery adapter with empty _active_sessions and no runner._running_agents must not kill live card.
+        adapter, _sess = await self._card(running=False)
+        adapter._active_sessions.clear()
+        await self._click(adapter)
+        adapter.handle_message.assert_awaited_once()
+
+    async def test_toctou_turn_finishing_before_main_loop_dispatch_does_not_send_stop(self) -> None:
+        adapter, sess = await self._card(running=True)
+        # Click while running -> scheduled on main loop; turn finishes before loop runs _trigger_stop.
+        resp = adapter._action_router.handle_action_sync(_stop_cb(clicker="ou_owner", chat_id="oc_dm"))
+        self.assertEqual(resp.toast.type, "info")
+        adapter._active_sessions.pop(sess._owner_session_key, None)
+        adapter._active_sessions["agent:main:feishu_card2:group:oc_dm:ou_other"] = asyncio.Event()
+        await asyncio.sleep(0.05)
+        adapter.handle_message.assert_not_awaited()
+        self.assertEqual(sess.state, StreamState.CLOSED)
 
 
 if __name__ == "__main__":

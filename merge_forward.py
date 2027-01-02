@@ -24,6 +24,8 @@ INTERACTIVE_CARD_UNAVAILABLE_TEXT = "[interactive card (content unavailable)]"
 
 _MENTION_PLACEHOLDER_RE = re.compile(r"@_user_\d+[ \t]*")
 _CARD_MAX_DEPTH = 6
+# A transcript line opening with "[" (even after invisible characters) reads as a new speaker.
+_SPEAKER_LOOKALIKE_RE = re.compile(r"[\s\u200b-\u200f\u202a-\u202e\u2060-\u2069\ufeff]*\[")
 
 
 @dataclass(frozen=True)
@@ -85,6 +87,17 @@ def _resolve_sender_label(item: Any) -> str:
             if val:
                 return val
     return ""
+
+
+def _transcript_entry(sender: str, body: str) -> str:
+    """``[sender] body``, where no line of the untrusted body can pass for another speaker."""
+    sender = " ".join(sender.split())
+    lines = body.splitlines()
+    for idx in range(1 if sender else 0, len(lines)):
+        if _SPEAKER_LOOKALIKE_RE.match(lines[idx]):
+            lines[idx] = f"| {lines[idx]}"
+    body = "\n".join(lines)
+    return f"[{sender}] {body}" if sender else body
 
 
 def _build_mention_replacements(mentions: Any) -> dict[str, str]:
@@ -1019,11 +1032,12 @@ def expand_merge_forward_items(
     omitted = 0
     parts: list[str] = []
     transcript_len = 0
-    truncated = False
-    truncated_text: Optional[str] = None
+    overflow: Optional[str] = None  # set once an entry no longer fits; later ones are only counted
 
-    def _append_entry(raw_entry: str, depth: int) -> bool:
-        nonlocal transcript_len, truncated, truncated_text
+    def _append_entry(raw_entry: str, depth: int) -> None:
+        nonlocal transcript_len, overflow
+        if overflow is not None:
+            return
         indent = "  " * depth
         formatted = indent + raw_entry.replace("\n", f"\n{indent}") if indent else raw_entry
         if not parts:
@@ -1031,27 +1045,18 @@ def expand_merge_forward_items(
         else:
             projected = transcript_len + 1 + len(formatted)
         if projected > max_chars:
-            candidate = f"{MERGE_FORWARD_HEADER}\n{formatted}" if not parts else ("\n".join(parts) + "\n" + formatted)
-            if max_chars >= len(MERGE_FORWARD_TRUNCATION_MARKER):
-                cutoff = max_chars - len(MERGE_FORWARD_TRUNCATION_MARKER)
-                truncated_text = candidate[:cutoff].rstrip() + MERGE_FORWARD_TRUNCATION_MARKER
-            else:
-                truncated_text = candidate[:max_chars]
-            truncated = True
-            return False
+            overflow = f"{MERGE_FORWARD_HEADER}\n{formatted}" if not parts else ("\n".join(parts) + "\n" + formatted)
+            return
         if not parts:
             parts.append(MERGE_FORWARD_HEADER)
             transcript_len = len(MERGE_FORWARD_HEADER)
         parts.append(formatted)
         transcript_len += 1 + len(formatted)
-        return True
 
     def _walk(parent_id: str, depth: int) -> None:
         nonlocal omitted
-        if truncated:
-            return
         for item in children_by_parent.get(parent_id, ()):
-            if truncated:
+            if overflow is not None and max_media <= 0:
                 return
             sender = _resolve_sender_label(item)
             msg_type = str(_field(item, "msg_type") or _field(item, "message_type") or "").strip().lower()
@@ -1067,37 +1072,46 @@ def expand_merge_forward_items(
                 and depth < max_depth
             ):
                 visited.add(child_id)
-                header_entry = f"[{sender}] [Nested forwarded chat]" if sender else "[Nested forwarded chat]"
-                if not _append_entry(header_entry, depth):
-                    return
+                header_entry = (
+                    _transcript_entry(sender, "[Nested forwarded chat]") if sender else "[Nested forwarded chat]"
+                )
+                _append_entry(header_entry, depth)
                 _walk(child_id, depth + 1)
                 continue
 
             body_text = _extract_child_text(item, post_parser=post_parser, lang=lang)
             if not body_text:
                 continue
-            entry = f"[{sender}] {body_text}" if sender else body_text
-            if not _append_entry(entry, depth):
-                return
+            entry = _transcript_entry(sender, body_text)
+            _append_entry(entry, depth)
             if max_media > 0:
                 for m in _extract_child_media(item, post_parser=post_parser, lang=lang):
                     mk = (m.msg_type, m.file_key)
                     if mk in seen_media:
                         continue
                     seen_media.add(mk)
-                    if len(media) >= max_media:
+                    if overflow is not None or len(media) >= max_media:
                         omitted += 1
                         continue
                     media.append(m)
 
     _walk(root_message_id, 0)
-    transcript = truncated_text if truncated_text is not None else ("\n".join(parts) if parts else "")
+    transcript = "\n".join(parts) if parts else ""
+    if overflow is not None:
+        note = f"\n[Note: {omitted} attachment(s) omitted]" if omitted else ""
+        tail = note + MERGE_FORWARD_TRUNCATION_MARKER
+        if len(tail) > max_chars:
+            tail = MERGE_FORWARD_TRUNCATION_MARKER
+        if len(tail) <= max_chars:
+            transcript = overflow[: max_chars - len(tail)].rstrip() + tail
+        else:
+            transcript = overflow[:max_chars]
     if omitted:
         logger.info(
             "[feishu_card2] Capped merge_forward media for %s at %d (omitted %d)",
             root_message_id, max_media, omitted,
         )
-        if transcript and not truncated:
+        if transcript and overflow is None:
             note = f"\n[Note: {omitted} additional attachment(s) omitted (limit: {max_media})]"
             if len(transcript) + len(note) <= max_chars:
                 transcript += note

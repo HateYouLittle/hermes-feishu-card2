@@ -304,6 +304,10 @@ MESSAGES: dict[str, dict[str, str]] = {
         "en": "*Showing first {shown} of {total} options — add anything else in the note box.*",
         "zh": "*共 {total} 项，当前展示前 {shown} 项，其余可在补充说明中填写。*",
     },
+    "clarify_single_truncated_note": {
+        "en": "*Showing first {shown} of {total} options — type any other one below.*",
+        "zh": "*共 {total} 项，当前展示前 {shown} 项，其余可在下方输入。*",
+    },
     "clarify_custom_button": {
         "en": "Other (Custom Reply)",
         "zh": "其他（自定义回复）",
@@ -502,6 +506,10 @@ MESSAGES: dict[str, dict[str, str]] = {
         "en": "You are not authorized to perform this action.",
         "zh": "您无权执行此操作。",
     },
+    "card_action_stale_toast": {
+        "en": "This card has expired. Send the bot a message, then try again.",
+        "zh": "该卡片已过期，请先给机器人发一条消息，再重新操作。",
+    },
     "card_action_unavailable_toast": {
         "en": "Gateway is not ready to process this action.",
         "zh": "网关尚未就绪，暂无法处理此操作。",
@@ -613,6 +621,10 @@ MESSAGES: dict[str, dict[str, str]] = {
         "en": "☤ Hermes Update Prompt",
         "zh": "☤ Hermes 更新确认",
     },
+    "update_prompt_text_hint": {
+        "en": "Reply `/approve` (yes) or `/deny` (no), or type your answer.",
+        "zh": "回复 `/approve`（是）或 `/deny`（否），也可以直接输入答案。",
+    },
     "update_prompt_default_hint": {
         "en": "\n\n*Default:* `{default}`",
         "zh": "\n\n*默认选项：* `{default}`",
@@ -661,6 +673,10 @@ MESSAGES: dict[str, dict[str, str]] = {
     "stream_stop_triggered_toast": {
         "en": "Stopping generation...",
         "zh": "正在停止生成…",
+    },
+    "stream_stop_unavailable_toast": {
+        "en": "Could not tell which task this card belongs to. Nothing was stopped.",
+        "zh": "无法确定这张卡片对应的任务，未停止任何任务。",
     },
     "stream_stop_already_done_toast": {
         "en": "This reply has already finished.",

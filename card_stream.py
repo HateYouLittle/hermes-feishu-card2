@@ -6,6 +6,7 @@ import asyncio
 import bisect
 import json
 import logging
+import os
 import re
 import time
 import uuid
@@ -17,6 +18,7 @@ from .card_budget import (
     _active_table_header_at,
     _FENCE_LINE_RE,
     _open_fence_state_at,
+    degrade_excess_tables,
     downgrade_invalid_image_refs,
     find_markdown_split_point,
     measure_card_envelope_bytes,
@@ -98,6 +100,13 @@ _MAX_INTERIM_BODY_PARTS = 64
 _MAX_INTERIM_BODY_CHARS = 64 * 1024
 _MAX_ROLLOVER_DEPTH = 12
 _SESSION_IDLE_TTL_S = 30 * 60.0
+# A match of the final answer that starts mid-line must be this long to be trusted.
+_MIN_MIDLINE_MATCH_CHARS = 16
+# Background retries for a failed streaming_mode=False (the card would stay on "generating").
+_SETTINGS_CLOSE_RETRY_DELAYS_S = (2.0, 5.0, 15.0, 30.0)
+# Pause after a failed panel write (doubling up to the cap) instead of retrying on every delta.
+_PANEL_FAILURE_COOLDOWN_S = 2.0
+_PANEL_FAILURE_COOLDOWN_MAX_S = 10.0
 
 _PRIMARY_ARG_KEYS = (
     "command",
@@ -387,6 +396,72 @@ def _clip_tool_entry_line_utf8(entry: dict[str, str], max_bytes: int) -> str:
     if avail_preview <= 4:
         return _clip_head_utf8(base, max_bytes, suffix="")
     return f"{prefix}{_clip_head_utf8(preview, avail_preview)}{suffix}"
+
+
+def _align_final_with_stream(streamed: str, final: str, committed: int) -> Optional[str]:
+    """Rebase ``final`` onto the cumulative ``streamed`` text, keeping its first ``committed`` chars.
+
+    After a tool round the authoritative final is only the last model response (stripped), while
+    the stream also holds earlier narration and the host's ``\n\n`` break. Finds where ``final``
+    starts inside ``streamed`` and returns ``streamed[:start] + final``, or ``None`` when no start
+    leaves the already-committed prefix unchanged.
+    """
+    body = final.strip()
+    if len(body) < 8:
+        return None
+    probe = body[:16]
+    best: tuple[int, int] = (0, -1)  # (common length, start)
+    start = streamed.find(probe)
+    while start >= 0:
+        if start < committed and start + len(body) > committed:
+            common = len(os.path.commonprefix((streamed[start : start + len(body)], body)))
+            head = streamed[:start].rstrip(" \t")
+            at_line_start = not head or head.endswith("\n")
+            min_common = 8 if at_line_start else _MIN_MIDLINE_MATCH_CHARS
+            if common >= min_common and start + common >= committed:
+                best = max(best, (common, start))
+        start = streamed.find(probe, start + 1)
+    return streamed[: best[1]] + body if best[1] >= 0 else None
+
+
+def _visible_prefix_len(shown: str, remaining: str) -> int:
+    """How many leading chars of ``remaining`` the card already shows at the end of ``shown``.
+
+    Both are raw (chip-free) markdown. ``shown`` may carry earlier narration that the
+    authoritative final no longer has, so the match may start at any line of ``shown``.
+    """
+    lead = len(remaining) - len(remaining.lstrip())
+    body = remaining[lead:]
+    visible = shown.rstrip()
+    if not body or not visible:
+        return 0
+    candidates = [visible]
+    # The host and the splitter append a closing fence to an unfinished code block.
+    head, _, last_line = visible.rpartition("\n")
+    if last_line.strip() in {"```", "~~~"}:
+        candidates.append(head.rstrip())
+    for text in candidates:
+        # Line starts, plus mid-line places where a response was appended without a break.
+        line_starts = {0} | {m.end() for m in re.finditer("\n", text)}
+        starts = set(line_starts)
+        if len(body) >= _MIN_MIDLINE_MATCH_CHARS:
+            probe = body[:_MIN_MIDLINE_MATCH_CHARS]
+            found = text.find(probe)
+            while found >= 0:
+                starts.add(found)
+                found = text.find(probe, found + 1)
+        for start in sorted(starts):  # earliest first: the longest overlap wins
+            chunk = text[start:].lstrip()
+            if not chunk:
+                continue
+            # A short match in the middle of the card is likely coincidence; resend then.
+            if start in line_starts:
+                ok_len = start == 0 or len(chunk) >= 8 or chunk == body.rstrip()
+            else:
+                ok_len = len(chunk) >= _MIN_MIDLINE_MATCH_CHARS
+            if ok_len and body.startswith(chunk):
+                return lead + len(chunk)
+    return 0
 
 
 def _strip_stream_cursor(text: str) -> str:
@@ -1050,6 +1125,11 @@ def _is_active_state_session(session: Any) -> bool:
 class CardStreamSession:
     """Manages one logical streaming reply (spanning 1+ CardKit cards on rollover)."""
 
+    # Panel write backoff state.
+    _panel_retry_at: float = 0.0
+    _panel_failure_streak: int = 0
+    _cardkit_failures: int = 0
+
     def __init__(
         self,
         *,
@@ -1136,6 +1216,8 @@ class CardStreamSession:
         self._carry_prefix: str = ""
         self._last_sent_body: str = ""
         self._last_committed_raw_len: int = 0
+        # Chip-free markdown behind ``_last_sent_body``: what the active card really shows.
+        self._last_committed_raw: str = ""
         self._last_put_failed_code: Optional[int] = None
         self._used_fallback_static: bool = False
 
@@ -1215,6 +1297,11 @@ class CardStreamSession:
         self._part_index: int = 1
         self.awaiting_approval_resume: bool = False
         self._approval_notice_active: bool = False
+        # Open approval/clarify prompts (hook driven; stream frames never clear them) and whether
+        # the card closed while one was open, leaving the completion notice still owed.
+        self._approval_prompt_open: bool = False
+        self._clarify_in_flight: bool = False
+        self._completion_notify_deferred: bool = False
 
     def _next_sequence(self) -> int:
         self._sequence += 1
@@ -1291,6 +1378,13 @@ class CardStreamSession:
         segs = self._display_segments(seg_raw, stream_base=stream_base, compose_interim=compose_interim)
         return self._render_segments(segs)
 
+    def _render_head_with_chips(self, head_raw: str) -> str:
+        """Render the slice that stays on a card being rolled over, closing any open fence."""
+        fence = _open_fence_state_at(head_raw)
+        if fence is not None:
+            head_raw = f"{head_raw.rstrip()}\n{fence[0]}"
+        return self._render_with_chips(head_raw, compose_interim=False)
+
     def _render_segments(self, segments: list[tuple[str, str]], *, escape_tags: bool = False) -> str:
         out: list[tuple[str, str]] = []
         for kind, text in segments:
@@ -1308,7 +1402,8 @@ class CardStreamSession:
                 merged += "\n\n" if (prev_kind == "prose" and kind == "prose") else "\n"
             merged += text
             prev_kind = kind
-        return merged
+        # Each segment was capped on its own; the table limit is per card.
+        return degrade_excess_tables(merged)
 
     def _display_segments(
         self,
@@ -1319,15 +1414,18 @@ class CardStreamSession:
     ) -> list[tuple[str, str]]:
         """Build ``[("prose"|"chips", text)]`` for a chip-free segment.
 
-        Carry prefix (fence/table continuation added by rollover) is never spliced into: chips
-        apply only to the live stream slice, mapped by stream offsets relative to ``stream_base``.
+        A carry prefix (fence/table continuation added by rollover) stays in one segment with the
+        text it opens, and chips are never placed inside it; tool offsets are stream offsets
+        relative to ``stream_base``.
         """
         base = self.segment_start_offset if stream_base is None else stream_base
         carry = self._carry_prefix if stream_base is None else ""
-        rest = seg_raw[len(carry):] if (carry and seg_raw.startswith(carry)) else seg_raw
         segs: list[tuple[str, str]] = []
-        if carry:
-            segs.append(("prose", carry.rstrip("\n")))
+        if carry and seg_raw.startswith(carry):
+            # Rendering the carry on its own would close its fence and leave the code unfenced.
+            return self._splice_chips_segments(
+                seg_raw, base=base - len(carry), exclude_offsets_before=base, carry_len=len(carry)
+            )
         if compose_interim and self._interim_body_parts and base == 0:
             # Interim narration mode: marks record how many tool entries ran before each paragraph;
             # remaining tool entries splice into the raw stream tail by offset.
@@ -1357,7 +1455,7 @@ class CardStreamSession:
                 )
             )
             return segs
-        segs.extend(self._splice_chips_segments(rest, base=base))
+        segs.extend(self._splice_chips_segments(seg_raw, base=base))
         return segs
 
     def _splice_chips_segments(
@@ -1367,8 +1465,9 @@ class CardStreamSession:
         base: int,
         min_entry_index: int = 0,
         exclude_offsets_before: Optional[int] = None,
+        carry_len: int = 0,
     ) -> list[tuple[str, str]]:
-        """Interleave chip segments into a raw stream slice (chip-free, carry excluded).
+        """Interleave chip segments into a raw stream slice (chip-free).
 
         Never snaps backwards across already-rendered prose; advances past newlines at the offset;
         defers a bucket that lands inside an open code fence to just past that fence's close
@@ -1387,6 +1486,8 @@ class CardStreamSession:
             if exclude_offsets_before is not None and raw_off < exclude_offsets_before:
                 continue
             pos = max(0, min(raw_off - base, n))
+            if pos <= carry_len:
+                pos = 0  # ran before this card's text: go above the reopened fence/table header
             pos = _snap_mid_sentence(stream_slice, pos, line_cache=line_cache)
             while pos < n and stream_slice[pos] == "\n":
                 pos += 1
@@ -1414,12 +1515,21 @@ class CardStreamSession:
             # No prose between this bucket and the previous one -> merge into the same chip row.
             pending.extend(buckets[pos])
             cursor = pos
+        closed_fence: Optional[tuple[str, str]] = None
         if pending:
             chips = _format_tool_chips(pending)
             if chips:
+                # Chips deferred to the end of an unclosed code block go after a closing fence.
+                fence = _open_fence_state_at(stream_slice[:cursor])
+                if fence is not None and segs and segs[-1][0] == "prose":
+                    segs[-1] = ("prose", f"{segs[-1][1].rstrip()}\n{fence[0]}")
+                    closed_fence = fence
                 segs.append(("chips", chips))
         if stream_slice[cursor:].strip():
-            segs.append(("prose", stream_slice[cursor:]))
+            tail = stream_slice[cursor:]
+            if closed_fence is not None:
+                tail = f"{closed_fence[0]}{closed_fence[1]}\n{tail.lstrip(chr(10))}"
+            segs.append(("prose", tail))
         return segs
 
     def _format_hidden_tools_line(self, count: int) -> str:
@@ -1438,6 +1548,8 @@ class CardStreamSession:
         self._live_tool_lines = []
         self._live_notice_text = ""
         self._last_sent_compact_status = ""
+        self._panel_retry_at = 0.0
+        self._panel_failure_streak = 0
 
     def _effective_live_tool_slots(self) -> int:
         if self.tool_timeline_max_entries > 0:
@@ -2186,6 +2298,14 @@ class CardStreamSession:
         else:
             self._stream_tail_text = clean_text or ""
         if self.segment_start_offset > 0:
+            aligned = (
+                _align_final_with_stream(self.full_text, clean_text, self.segment_start_offset)
+                if finalize
+                else None
+            )
+            if aligned is not None:
+                self.full_text = aligned
+                return
             prefix_probe = self.full_text[: min(64, self.segment_start_offset)]
             if len(clean_text) < self.segment_start_offset or (
                 prefix_probe and not clean_text.startswith(prefix_probe)
@@ -2379,8 +2499,9 @@ class CardStreamSession:
         if self.throttle_ms <= 0 or elapsed_ms >= self.throttle_ms:
             self._cancel_body_timer()
             ok = await self._flush_body_once()
-            # Mid-stream degrade keeps the text for finalize; False would make core re-send the answer.
-            return ok or self.state == StreamState.FALLBACK_STATIC
+            # Mid-stream degrade (or a concurrent create that failed) keeps the text for finalize;
+            # False would make core re-send the answer.
+            return ok or self.state in {StreamState.FALLBACK_STATIC, StreamState.IDLE}
 
         self._schedule_body_flush((self.throttle_ms - elapsed_ms) / 1000.0)
         return True
@@ -2644,6 +2765,8 @@ class CardStreamSession:
     ) -> None:
         if self.state in {StreamState.CLOSED, StreamState.FALLBACK_STATIC}:
             return
+        if tool_name == "clarify":
+            self._clarify_in_flight = True
         # Terminal-session tracking drives overlay stripping even when tool recording is off.
         if str(tool_name or "").strip() == "terminal":
             self._seen_terminal_tool = True
@@ -2680,6 +2803,8 @@ class CardStreamSession:
         error: Any = None,
         tool_call_id: str = "",
     ) -> None:
+        if tool_name == "clarify":
+            self._clarify_in_flight = False
         if not self._should_record_tools() or self.state in {StreamState.CLOSED, StreamState.FALLBACK_STATIC}:
             return
         self._touch_activity()
@@ -2927,6 +3052,7 @@ class CardStreamSession:
         await self.set_status_notice(t("hook_compaction_notice", self.language))
 
     async def mark_approval_waiting(self) -> None:
+        self._approval_prompt_open = True
         if self.state in {StreamState.CLOSED, StreamState.FALLBACK_STATIC}:
             return
         self.awaiting_approval_resume = True
@@ -2935,6 +3061,7 @@ class CardStreamSession:
             await self.set_status_notice(t("hook_approval_waiting", self.language))
 
     async def clear_approval_waiting(self) -> None:
+        self._approval_prompt_open = False
         self.awaiting_approval_resume = False
         if self._approval_notice_active:
             self._approval_notice_active = False
@@ -2984,7 +3111,7 @@ class CardStreamSession:
                 )
                 final_body = f"{trimmed_seg}\n\n{notice_block}" if trimmed_seg.strip() else notice_block
             await self._put_content_with_recovery(EL_MD_BODY, final_body)
-            await self._patch_settings_safe(streaming_mode=False, summary=resolved_reason)
+            await self._close_streaming_mode(resolved_reason)
             await self._remove_stop_bar_locked()
             try:
                 await self._finalize_panel_after_close_locked()
@@ -3002,6 +3129,15 @@ class CardStreamSession:
                 self._stop_bar_present = False
 
     async def _create_initial_card(self, *, title: Optional[str] = None) -> bool:
+        try:
+            return await self._open_card(title=title)
+        finally:
+            # A failed create must not leave the session in CREATING: later frames would then
+            # report failure and make core re-send a half answer. IDLE lets them retry.
+            if self.state == StreamState.CREATING and not self._interrupted:
+                self.state = StreamState.IDLE
+
+    async def _open_card(self, *, title: Optional[str] = None) -> bool:
         if self._interrupted:
             self.state = StreamState.CLOSED
             return False
@@ -3016,6 +3152,7 @@ class CardStreamSession:
         self._footer_element_present = False
         self._last_sent_body = ""
         self._last_committed_raw_len = 0
+        self._last_committed_raw = ""
         self._last_put_failed_code = None
         self._reset_live_panel_state()
         include_stop = bool(self.show_stop_button and self.chat_id)
@@ -3204,6 +3341,8 @@ class CardStreamSession:
             if self._last_put_failed_code == ERR_STREAM_TIMEOUT_CLOSED:
                 # Server closed current card and reopen+PATCH failed: preserve uncommitted text and carry prefix.
                 committed = min(self._last_committed_raw_len, len(raw_seg))
+                if not raw_seg.startswith(self._last_committed_raw):
+                    committed = _visible_prefix_len(self._last_committed_raw, raw_seg)
                 if committed <= len(self._carry_prefix):
                     committed = 0
                     carry_next = self._carry_prefix
@@ -3261,6 +3400,7 @@ class CardStreamSession:
 
         self._last_sent_body = head_prepared
         self._last_committed_raw_len = len(raw_seg)
+        self._last_committed_raw = raw_seg
         self._last_body_flush_at = time.monotonic()
         return True
 
@@ -3302,6 +3442,7 @@ class CardStreamSession:
                     self._last_sent_body = full_render or " "
                     head_prepared = full_render
                     self._last_committed_raw_len = len(raw_seg)
+                    self._last_committed_raw = raw_seg
                     self._last_body_flush_at = time.monotonic()
                     return True
                 if pre_write_res == "fallback":
@@ -3315,7 +3456,7 @@ class CardStreamSession:
             head_display = (
                 head_prepared
                 if (is_final or not self._chips_active() or pre_write_res is not None)
-                else self._render_with_chips(raw_seg[:cut], compose_interim=False)
+                else self._render_head_with_chips(raw_seg[:cut])
             )
             write_res = (
                 pre_write_res
@@ -3345,7 +3486,7 @@ class CardStreamSession:
                     head_r_disp = (
                         head_r
                         if (is_final or not self._chips_active())
-                        else self._render_with_chips(raw_seg[:cut_r], compose_interim=False)
+                        else self._render_head_with_chips(raw_seg[:cut_r])
                     )
                     retry_res = await self._put_content_with_recovery(EL_MD_BODY, head_r_disp or " ")
                     if retry_res == "ok":
@@ -3354,6 +3495,7 @@ class CardStreamSession:
                         head_prepared = head_r_disp
                         self._last_sent_body = head_r_disp or " "
                         self._last_committed_raw_len = effective_cut
+                        self._last_committed_raw = raw_seg[:effective_cut]
                         if effective_cut >= len(raw_seg) and not effective_carry:
                             # Entire remaining segment landed on the current card — do not open an empty continuation card.
                             self.state = StreamState.STREAMING
@@ -3365,6 +3507,8 @@ class CardStreamSession:
                 else:
                     # Card died with 200850 during rollover write: keep uncommitted text & carry prefix for next card.
                     effective_cut = min(self._last_committed_raw_len, len(raw_seg))
+                    if not raw_seg.startswith(self._last_committed_raw):
+                        effective_cut = _visible_prefix_len(self._last_committed_raw, raw_seg)
                     if effective_cut <= len(self._carry_prefix):
                         effective_cut = 0
                         effective_carry = self._carry_prefix
@@ -3382,10 +3526,10 @@ class CardStreamSession:
             else:
                 self._last_sent_body = head_prepared or " "
                 self._last_committed_raw_len = effective_cut
+                self._last_committed_raw = raw_seg[:effective_cut]
 
-        await self._patch_settings_safe(
-            streaming_mode=False,
-            summary=_short_summary(head_prepared) if head_prepared else t("stream_part_summary", self.language, part=self._part_index),
+        await self._close_streaming_mode(
+            _short_summary(head_prepared) if head_prepared else t("stream_part_summary", self.language, part=self._part_index)
         )
         await self._remove_stop_bar_locked()
         had_status = bool(self._status_notice)
@@ -3404,12 +3548,19 @@ class CardStreamSession:
         )
 
         interim_prefix_len = 0
+        stripped_lead = 0
         if self.segment_start_offset == 0 and self._interim_body_parts:
-            # ``raw_seg`` had interim commentary prepended for rendering; those characters are
-            # not part of ``full_text`` and must never advance ``segment_start_offset``.
-            interim_prefix_len = max(0, len(raw_seg) - len(self.full_text) - len(self._carry_prefix))
+            # ``raw_seg`` is "<interim>\n\n<full_text.strip()>". The interim characters are not part
+            # of ``full_text``; its stripped leading whitespace is. Measure from the interim parts,
+            # because ``full_text`` may have grown while this rollover awaited.
+            interim = self._compose_interim_body("", with_chips=False)
+            if raw_seg.startswith(f"{interim}\n\n"):
+                interim_prefix_len = len(interim) + 2
+            elif raw_seg == interim and raw_seg != self.full_text.strip():
+                interim_prefix_len = len(interim)
+            stripped_lead = len(self.full_text) - len(self.full_text.lstrip())
         if effective_cut > len(self._carry_prefix) + interim_prefix_len:
-            consumed_from_full = effective_cut - len(self._carry_prefix) - interim_prefix_len
+            consumed_from_full = effective_cut - len(self._carry_prefix) - interim_prefix_len + stripped_lead
         elif skip_head_write or effective_cut == 0 or interim_prefix_len:
             consumed_from_full = 0
         else:
@@ -3467,7 +3618,7 @@ class CardStreamSession:
                 if self._last_sent_body
                 else t("stream_summary_completed", self.language)
             )
-            await self._patch_settings_safe(streaming_mode=False, summary=summary)
+            await self._close_streaming_mode(summary)
             await self._remove_stop_bar_locked()
             if self._panel_inserted or had_status or not self._status_deleted:
                 await self._finalize_panel_after_close_locked()
@@ -3480,6 +3631,8 @@ class CardStreamSession:
             )
 
     async def _finalize_stream_inner(self) -> bool:
+        # Core closes the stream before it shows an approval/clarify prompt: not a completion.
+        waiting = self._approval_prompt_open or self._clarify_in_flight
         async with self._card_lock:
             if self.state == StreamState.CLOSED:
                 return True
@@ -3512,13 +3665,17 @@ class CardStreamSession:
 
             seg = self._last_sent_body or self._render_body(self._current_raw_segment())
             summary = _short_summary(seg) or t("stream_summary_completed", self.language)
-            await self._patch_settings_safe(streaming_mode=False, summary=summary)
+            await self._close_streaming_mode(summary)
             await self._remove_stop_bar_locked()
             await self._finalize_panel_after_close_locked()
             await self._clear_hidden_notice_and_finalize_footer_locked(compute_stats=self.footer_stats)
             self.state = StreamState.CLOSED
             self._cancel_timers()
-            self._schedule_completion_notify()
+            waiting = waiting or self._approval_prompt_open or self._clarify_in_flight
+            if waiting:
+                self._completion_notify_deferred = True
+            else:
+                self._schedule_completion_notify()
             return True
 
     def _schedule_completion_notify(self) -> None:
@@ -3602,13 +3759,12 @@ class CardStreamSession:
     async def _flush_fallback_static(self) -> bool:
         """Level 2 & 3 fallback: send remaining text as static Card 2.0 chunks or plain text."""
         remaining_raw = self._current_raw_segment()
-        committed = min(self._last_committed_raw_len, len(remaining_raw))
-        if (
-            self.card_id
-            and committed > 0
-            and self._last_sent_body
-            and self._render_body(remaining_raw[:committed]) == self._last_sent_body
-        ):
+        committed = (
+            _visible_prefix_len(self._last_committed_raw, remaining_raw)
+            if self.card_id and self._last_sent_body
+            else 0
+        )
+        if committed > 0:
             # The streaming card already shows this prefix: only send the uncommitted tail.
             head_raw = remaining_raw[:committed]
             tail_raw = remaining_raw[committed:]
@@ -3623,7 +3779,7 @@ class CardStreamSession:
                     table_hdr = _active_table_header_at(head_raw, tail_raw)
                     if table_hdr is not None:
                         reopen = f"{table_hdr}\n"
-                remaining_raw = f"{reopen}{tail_raw}"
+                remaining_raw = f"{reopen}{tail_raw.lstrip(chr(10))}"
             if not remaining_raw:
                 self._used_fallback_static = True
                 self.card_id = None
@@ -3758,10 +3914,22 @@ class CardStreamSession:
     async def _flush_panel_locked(self) -> None:
         if self.state in {StreamState.CLOSED, StreamState.FALLBACK_STATIC} or not self._panels_enabled:
             return
+        cooldown_s = self._panel_retry_at - time.monotonic()
+        if cooldown_s > 0:
+            self._schedule_panel_flush(cooldown_s)
+            return
+        failures_before = self._cardkit_failures
         if self.panel_streaming_mode == "compact":
             await self._flush_compact_panel_locked()
+        else:
+            await self._flush_fixed_window_panel_locked()
+        if self._cardkit_failures == failures_before:
+            self._panel_failure_streak = 0
             return
-        await self._flush_fixed_window_panel_locked()
+        delay_s = min(_PANEL_FAILURE_COOLDOWN_S * (2**self._panel_failure_streak), _PANEL_FAILURE_COOLDOWN_MAX_S)
+        self._panel_failure_streak = min(self._panel_failure_streak + 1, 8)
+        self._panel_retry_at = time.monotonic() + delay_s
+        self._schedule_panel_flush(delay_s)
 
     async def _flush_compact_panel_locked(self) -> None:
         if not self._has_live_panel_activity():
@@ -4312,6 +4480,7 @@ class CardStreamSession:
                     )
                     await asyncio.sleep(delay_s)
                     continue
+                self._cardkit_failures += 1
                 return FeishuApiResult(ok=False, code=-1, msg=str(exc) or type(exc).__name__)
             if not getattr(res, "ok", False):
                 code = getattr(res, "code", None)
@@ -4350,6 +4519,8 @@ class CardStreamSession:
                     )
                     await asyncio.sleep(delay_s)
                     continue
+                if method != "DELETE":  # housekeeping deletes retry on the next flush
+                    self._cardkit_failures += 1
             return res
 
     async def _patch_element_content_with_retry(self, element_id: str, content: str) -> str:
@@ -4527,6 +4698,48 @@ class CardStreamSession:
             )
         return res.ok
 
+    async def _close_streaming_mode(self, summary: str) -> None:
+        """Turn streaming mode off for a card that is done, retrying in the background if needed."""
+        if await self._patch_settings_safe(streaming_mode=False, summary=summary) or not self.card_id:
+            return
+        task = asyncio.create_task(self._retry_close_streaming(self.card_id, self._sequence, summary))
+        self._bg_tasks.add(task)
+        task.add_done_callback(self._bg_tasks.discard)
+
+    async def _retry_close_streaming(self, card_id: str, last_sequence: int, summary: str) -> None:
+        settings = build_settings_payload(
+            streaming_mode=False,
+            summary=summary,
+            lang=self.language,
+            width_mode=self.card_width_mode,
+        )
+        for delay_s in _SETTINGS_CLOSE_RETRY_DELAYS_S:
+            await asyncio.sleep(delay_s)
+            res: Optional[FeishuApiResult] = None
+            if card_id == self.card_id:
+                async with self._card_lock:
+                    if card_id == self.card_id:
+                        res = await self._cardkit_request(
+                            "PATCH",
+                            "/open-apis/cardkit/v1/cards/:card_id/settings",
+                            paths={"card_id": card_id},
+                            body={"settings": settings, "sequence": self._next_sequence()},
+                            with_sequence=False,
+                        )
+            if res is None:
+                # Rolled over or detached: skip past the writes that followed the failure.
+                last_sequence += 100
+                res = await self._cardkit_request(
+                    "PATCH",
+                    "/open-apis/cardkit/v1/cards/:card_id/settings",
+                    paths={"card_id": card_id},
+                    body={"settings": settings, "sequence": last_sequence},
+                    with_sequence=False,
+                )
+            if res.ok:
+                return
+        logger.warning("[feishu_card2] card=%s may still show as generating: settings retries failed", card_id)
+
     def _schedule_body_flush(self, delay_s: float) -> None:
         if self._pending_flush_task is not None and not self._pending_flush_task.done():
             return
@@ -4560,6 +4773,14 @@ class CardStreamSession:
         async def _delayed() -> None:
             try:
                 await asyncio.sleep(max(0.01, delay_s))
+                # Only the wait is cancellable. Cancelling a request already sent leaves the
+                # server updated and ``_panel_inserted`` stale, so the final panel write fails.
+                # The card lock still orders this flush before finalize.
+                task = asyncio.current_task()
+                if task is not None and self._pending_panel_task is task:
+                    self._pending_panel_task = None
+                    self._bg_tasks.add(task)
+                    task.add_done_callback(self._bg_tasks.discard)
                 async with self._card_lock:
                     await self._flush_panel_locked()
             except asyncio.CancelledError:
@@ -4602,6 +4823,33 @@ class CardStreamManager:
         # Recently finalized stream cards (runtime footer attachment after finalize):
         # ``(chat_id, thread_id) -> (session, monotonic finalize time)``.
         self._recent_final_cards: OrderedDict[tuple[str, str], tuple[CardStreamSession, float]] = OrderedDict()
+        # Cards closed at a prompt boundary that still owe their completion notice.
+        self._deferred_notify: OrderedDict[tuple[str, str], CardStreamSession] = OrderedDict()
+
+    def _track_deferred_notify(self, key: tuple[str, str], session: CardStreamSession) -> None:
+        if getattr(session, "_completion_notify_deferred", False):
+            self._deferred_notify[key] = session
+            while len(self._deferred_notify) > _MAX_RECENT_FINAL_CARDS:
+                self._deferred_notify.popitem(last=False)
+            return
+        owed = self._deferred_notify.get(key)
+        # A later card of the same session finished the turn and sends its own notice.
+        if owed is not None and getattr(session, "card_id", None) and not _owned_by_other(
+            owed, _owner_session_key(session)
+        ):
+            self._deferred_notify.pop(key, None)
+
+    def notify_after_final_send(
+        self, chat_id: str, *, thread_id: Optional[str] = None, reply_to: Optional[str] = None
+    ) -> None:
+        """Send the completion notice owed by a turn whose answer went out through ``send()``."""
+        key = self._key(chat_id, thread_id)
+        session = self._deferred_notify.get(key)
+        caller_key = _current_session_key()
+        if session is None or not _final_send_belongs_to(session, reply_to, caller_key):
+            return
+        self._deferred_notify.pop(key, None)
+        session._schedule_completion_notify()
 
     def _key(self, chat_id: str, thread_id: Optional[str]) -> tuple[str, str]:
         return (chat_id, thread_id or "")
@@ -4707,9 +4955,11 @@ class CardStreamManager:
                 seen_ids.add(id(sess))
                 sessions_to_close.append(sess)
 
+        recent_sessions = [sess for sess, _ in self._recent_final_cards.values()]
         self._sessions.clear()
         self._pending_final_cards.clear()
         self._recent_final_cards.clear()
+        self._deferred_notify.clear()
         if "_turn_sessions" in self.__dict__:
             self._turn_sessions.clear()
 
@@ -4726,6 +4976,16 @@ class CardStreamManager:
             else:
                 sess._interrupted = True
                 sess.state = StreamState.CLOSED
+            bg_tasks = list(getattr(sess, "_bg_tasks", ()))
+            for task in bg_tasks:
+                if not task.done():
+                    task.cancel()
+            if bg_tasks:
+                await asyncio.gather(*bg_tasks, return_exceptions=True)
+
+        for sess in recent_sessions:
+            if id(sess) in seen_ids:
+                continue
             bg_tasks = list(getattr(sess, "_bg_tasks", ()))
             for task in bg_tasks:
                 if not task.done():
@@ -5015,6 +5275,14 @@ class CardStreamManager:
                 ),
             )
             session._owner_session_key = _current_session_key()
+            owed = self._deferred_notify.get(key)
+            if (
+                owed is not None
+                and turn_id
+                and getattr(owed, "_owner_turn_id", None) != turn_id
+                and not _owned_by_other(owed, session._owner_session_key)
+            ):
+                self._deferred_notify.pop(key, None)
             occupied = self._sessions.get(key)
             if (
                 occupied is None
@@ -5124,6 +5392,7 @@ class CardStreamManager:
                             turn_map.pop(tid, None)
                 self._registry.unregister_stream(session)
                 self._record_recent_final_card(session)
+                self._track_deferred_notify(key, session)
         return ok
 
     def get_active_session_for_stop(
@@ -5186,6 +5455,10 @@ class CardStreamManager:
                     await sess.interrupt(reason=reason)
                 finally:
                     self._registry.unregister_stream(sess)
+
+        owed = self._deferred_notify.get(key)
+        if owed is not None and _eligible(owed) and not expected_mid:
+            self._deferred_notify.pop(key, None)
 
         def _pop_recent_final_if_eligible() -> None:
             entry = self._recent_final_cards.get(key)
@@ -5278,6 +5551,8 @@ class CardStreamManager:
             await session.flush_panel_now()
         if session is None or session.state != StreamState.STREAMING or not session.card_id:
             return None
+        session._approval_prompt_open = False  # a final send means nothing is waiting
+        session._clarify_in_flight = False
         session.awaiting_approval_resume = False
         session._clear_approval_notice_if_active()
         try:
@@ -5304,6 +5579,7 @@ class CardStreamManager:
                 thread_id or "",
             )
             self._record_recent_final_card(session)
+            self._track_deferred_notify(key, session)
             return session.card_message_id or "__adopted__"
         return None
 

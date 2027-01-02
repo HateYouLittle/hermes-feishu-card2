@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import uuid
 from pathlib import Path
 from typing import Any, Callable, Optional
 
@@ -86,19 +87,21 @@ async def standalone_send(
     receive_id_type = "open_id" if str(chat_id).startswith("ou_") else "chat_id"
     anchor_reply_id = str(thread_id) if (thread_id and str(thread_id).startswith("om_")) else None
 
-    async def _deliver_one(msg_type: str, content: str) -> Any:
+    async def _deliver_one(msg_type: str, content: str, *, req_uuid: Optional[str] = None) -> Any:
         if anchor_reply_id:
             return await tr.reply_message(
                 anchor_reply_id,
                 msg_type,
                 content,
                 reply_in_thread=True,
+                req_uuid=req_uuid,
             )
         return await tr.send_message(
             chat_id,
             msg_type,
             content,
             receive_id_type=receive_id_type,
+            req_uuid=req_uuid,
         )
 
     try:
@@ -122,12 +125,15 @@ async def standalone_send(
                 )
                 card = build_cron_card(chunk_title, chunk, status=status, lang=lang)
                 card_json = json.dumps(card, ensure_ascii=False)
+                # One uuid for card and fallback: a 5xx can follow an accepted card, and Feishu
+                # posts at most one message per uuid.
+                chunk_uuid = str(uuid.uuid4())
                 try:
-                    res = await _deliver_one("interactive", card_json)
+                    res = await _deliver_one("interactive", card_json, req_uuid=chunk_uuid)
                     if not res.ok:
                         # Plain-text fallback
                         fallback = json.dumps({"text": chunk}, ensure_ascii=False)
-                        res = await _deliver_one("text", fallback)
+                        res = await _deliver_one("text", fallback, req_uuid=chunk_uuid)
                     if not res.ok:
                         return outcome.failure(
                             send_error(f"Feishu error {res.code}: {res.msg}", nothing_sent=False)

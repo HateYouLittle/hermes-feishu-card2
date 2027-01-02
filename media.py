@@ -11,9 +11,10 @@ import re
 import shutil
 import subprocess
 import threading
+import zlib
 from pathlib import Path
 from typing import Any, Optional
-from urllib.parse import urlparse
+from urllib.parse import urljoin, urlparse
 
 from gateway.platforms.base import (
     cache_audio_from_bytes_async,
@@ -51,6 +52,10 @@ def _run_sdk_upload_locked(fn: Any, req: Any) -> Any:
 MAX_FEISHU_IMAGE_BYTES = 10 * 1024 * 1024  # 10 MB
 MAX_FEISHU_FILE_BYTES = 30 * 1024 * 1024  # 30 MB
 _OPUS_NATIVE_EXTS = frozenset({".opus", ".ogg"})
+
+_REMOTE_DOWNLOAD_TIMEOUT_S = 60.0
+_REMOTE_MAX_REDIRECTS = 10
+_REDIRECT_STATUSES = frozenset({301, 302, 303, 307, 308})
 
 _FEISHU_FILE_TYPE_MAP = {
     ".opus": "opus",
@@ -356,12 +361,52 @@ def _check_stream_size(size: int, *, media_type: str, max_bytes: Optional[int] =
 
 
 async def download_remote_bytes(url: str, *, max_bytes: Optional[int] = None) -> tuple[bytes, str]:
-    """Download remote media strictly via Hermes' SSRF-guarded ``platform_http_client`` with streaming size cap."""
+    """Download remote media strictly via Hermes' SSRF-guarded ``platform_http_client`` with streaming size cap.
+
+    The URL is untrusted, so the whole download (redirects included) shares one deadline.
+    """
     effective_limit = _resolve_stream_byte_limit(max_bytes) or MAX_FEISHU_FILE_BYTES
+    try:
+        return await asyncio.wait_for(_fetch_remote_bytes(url, effective_limit), _REMOTE_DOWNLOAD_TIMEOUT_S)
+    except asyncio.TimeoutError:
+        raise TimeoutError(
+            f"Remote media download timed out after {_REMOTE_DOWNLOAD_TIMEOUT_S:g}s"
+        ) from None
+
+
+def _decompress_wbits(encodings: list[str]) -> Optional[int]:
+    """Return ``zlib.decompressobj`` wbits for a single supported HTTP content-encoding, else None."""
+    if len(encodings) != 1:
+        return None
+    enc = encodings[0]
+    if enc in {"gzip", "x-gzip"}:
+        return 16 + zlib.MAX_WBITS
+    if enc == "deflate":
+        return zlib.MAX_WBITS
+    return None
+
+
+async def _fetch_remote_bytes(url: str, limit: int) -> tuple[bytes, str]:
+    # Redirects are followed by hand: with follow_redirects=True httpx buffers and decompresses every
+    # intermediate body without limit. Each hop is still a request on the guarded client, so the host's
+    # connect-time check and redirect hook apply to all of them.
+    target = url
     async with platform_http_client() as client:
-        if callable(getattr(client, "stream", None)):
-            async with client.stream("GET", url, follow_redirects=True) as resp:
+        for _hop in range(_REMOTE_MAX_REDIRECTS + 1):
+            async with client.stream(
+                "GET", target, follow_redirects=False, headers={"Accept-Encoding": "identity"}
+            ) as resp:
+                location = str(resp.headers.get("location") or "").strip()
+                if location and getattr(resp, "status_code", 200) in _REDIRECT_STATUSES:
+                    target = urljoin(str(resp.url), location)
+                    continue
                 resp.raise_for_status()
+                encoding = str(resp.headers.get("content-encoding") or "").strip()
+                encodings = [
+                    part.strip().lower()
+                    for part in encoding.split(",")
+                    if part.strip() and part.strip().lower() != "identity"
+                ]
                 cl_hdr = str(resp.headers.get("content-length") or "").strip()
                 if cl_hdr:
                     try:
@@ -369,28 +414,57 @@ async def download_remote_bytes(url: str, *, max_bytes: Optional[int] = None) ->
                     except ValueError:
                         declared = 0
                     if declared > 0:
-                        _check_stream_size(declared, media_type="remote media", max_bytes=effective_limit)
+                        _check_stream_size(declared, media_type="remote media", max_bytes=limit)
                 buf = bytearray()
-                async for chunk in resp.aiter_bytes():
-                    if not chunk:
-                        continue
-                    buf.extend(chunk)
-                    if len(buf) > effective_limit:
-                        _check_stream_size(len(buf), media_type="remote media", max_bytes=effective_limit)
+                if not encodings:
+                    async for chunk in resp.aiter_bytes():
+                        if not chunk:
+                            continue
+                        buf.extend(chunk)
+                        if len(buf) > limit:
+                            _check_stream_size(len(buf), media_type="remote media", max_bytes=limit)
+                else:
+                    # Single-layer gzip/deflate (e.g. pre-compressed S3/R2 objects or proxies ignoring
+                    # Accept-Encoding: identity) is decompressed with a strict per-call output cap;
+                    # stacked or unknown encodings (like double-gzip bombs) are refused unread.
+                    wbits = _decompress_wbits(encodings)
+                    if wbits is None or not hasattr(resp, "aiter_raw"):
+                        raise ValueError(f"Refusing remote media with Content-Encoding: {encoding[:60]}")
+                    decomp = zlib.decompressobj(wbits)
+                    raw_total = 0
+                    try:
+                        async for raw_chunk in resp.aiter_raw():
+                            if not raw_chunk:
+                                continue
+                            raw_total += len(raw_chunk)
+                            if raw_total > limit:
+                                _check_stream_size(raw_total, media_type="remote media", max_bytes=limit)
+                            piece = decomp.decompress(raw_chunk, limit - len(buf) + 1)
+                            if piece:
+                                buf.extend(piece)
+                            if len(buf) > limit or decomp.unconsumed_tail:
+                                _check_stream_size(
+                                    max(len(buf), limit + 1), media_type="remote media", max_bytes=limit
+                                )
+                        tail = decomp.flush(limit - len(buf) + 1)
+                        if tail:
+                            buf.extend(tail)
+                    except zlib.error as exc:
+                        raise ValueError(f"Invalid compressed remote media ({encodings[0]}): {exc}") from None
+                    if not decomp.eof:
+                        raise ValueError(f"Truncated compressed remote media ({encodings[0]})")
+                    if len(buf) > limit:
+                        _check_stream_size(len(buf), media_type="remote media", max_bytes=limit)
                 data = bytes(buf)
-                _check_stream_size(len(data), media_type="remote media", max_bytes=effective_limit)
+                _check_stream_size(len(data), media_type="remote media", max_bytes=limit)
                 content_type = str(resp.headers.get("content-type") or "").split(";")[0].strip()
-        else:
-            resp = await client.get(url, follow_redirects=True)
-            resp.raise_for_status()
-            data = await resp.aread()
-            _check_stream_size(len(data), media_type="remote media", max_bytes=effective_limit)
-            content_type = str(resp.headers.get("content-type") or "").split(";")[0].strip()
-        if not content_type:
-            url_path = urlparse(url).path or url
-            guessed, _ = mimetypes.guess_type(url_path)
-            content_type = guessed or "application/octet-stream"
-        return data, content_type
+                if not content_type:
+                    final_url = str(getattr(resp, "url", "") or target)
+                    url_path = urlparse(final_url).path or final_url
+                    guessed, _ = mimetypes.guess_type(url_path)
+                    content_type = guessed or "application/octet-stream"
+                return data, content_type
+    raise ValueError("Remote media redirected too many times")
 
 
 def _read_raw_file_bounded(raw_file: Any, limit: int, resource_type: str) -> bytes:

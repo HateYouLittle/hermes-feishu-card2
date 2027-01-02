@@ -1039,6 +1039,19 @@ def build_clarify_card(
             )
         if opt_buttons:
             elements.extend(_build_two_col_button_grid(opt_buttons, row_prefix="clr_row"))
+        if len(normalized_choices) > len(opt_buttons):
+            elements.append(
+                {
+                    "tag": "markdown",
+                    "element_id": validate_element_id("clr_single_hint"),
+                    "content": t(
+                        "clarify_single_truncated_note",
+                        lang,
+                        shown=len(opt_buttons),
+                        total=len(normalized_choices),
+                    ),
+                }
+            )
         # Card 2.0 requires `form` at body top-level. Render a dedicated inline custom-reply
         # input form alongside (or instead of, for open-ended questions) option buttons so
         # users can type and submit custom answers directly on the card.

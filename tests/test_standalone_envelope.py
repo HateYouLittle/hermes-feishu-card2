@@ -87,5 +87,47 @@ class StandaloneSuccessEnvelopeTest(unittest.IsolatedAsyncioTestCase):
         self.assertIs(out.get("success"), True)
 
 
+class _UuidDedupeTransport:
+    """Feishu's send contract: at most one successful message per request ``uuid``."""
+
+    def __init__(self, *, card_lands: bool, card_code: int):
+        self.card_lands = card_lands
+        self.card_code = card_code
+        self.visible = []
+        self._by_uuid = {}
+
+    async def send_message(self, chat_id, msg_type, content, *, req_uuid=None, **kw):
+        key = req_uuid or object()
+        if msg_type == "interactive":
+            if self.card_lands:
+                self._by_uuid[key] = "om_card"
+                self.visible.append(msg_type)
+            return _Res(False, self.card_code, msg="card failed")
+        if key not in self._by_uuid:
+            self._by_uuid[key] = "om_text"
+            self.visible.append(msg_type)
+        return _Res(True, 0, {"message_id": self._by_uuid[key]})
+
+
+class StandaloneFallbackDedupeTest(unittest.IsolatedAsyncioTestCase):
+    async def _send(self, tr):
+        return await standalone_send(
+            SimpleNamespace(extra={}), "oc_chat", "report", transport=tr, language="en",
+            get_plugin_config=lambda k, d=None: d,
+        )
+
+    async def test_card_accepted_but_answered_5xx_is_not_posted_again_as_text(self):
+        tr = _UuidDedupeTransport(card_lands=True, card_code=500)
+        out = await self._send(tr)
+        self.assertEqual(tr.visible, ["interactive"])
+        self.assertIs(out.get("success"), True)
+
+    async def test_rejected_card_still_falls_back_to_text(self):
+        tr = _UuidDedupeTransport(card_lands=False, card_code=230099)
+        out = await self._send(tr)
+        self.assertEqual(tr.visible, ["text"])
+        self.assertIs(out.get("success"), True)
+
+
 if __name__ == "__main__":
     unittest.main()

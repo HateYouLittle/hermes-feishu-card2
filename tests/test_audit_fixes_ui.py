@@ -443,7 +443,7 @@ class TestP1ActionsHardening(unittest.IsolatedAsyncioTestCase):
             await asyncio.sleep(0.03)
             self.assertEqual(mock_res.await_count, 1)
 
-            # Replay click with session_key present -> immediately returns expired card, never re-invokes resolve
+            # Replay click with session_key present -> toast only (the card keeps its result), never re-invokes resolve
             replay = adapter._action_router.handle_action_sync(
                 _cb(
                     chat_id="oc_dm",
@@ -451,7 +451,7 @@ class TestP1ActionsHardening(unittest.IsolatedAsyncioTestCase):
                 )
             )
             self.assertEqual(replay.toast.type, "warning")
-            self.assertEqual(replay.card.data["header"]["template"], "grey")
+            self.assertIsNone(replay.card)
             await asyncio.sleep(0.03)
             self.assertEqual(mock_res.await_count, 1)
 

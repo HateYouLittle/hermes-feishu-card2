@@ -162,5 +162,45 @@ class ForumThreadIdUnificationTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(adp.get_chat_info.await_count, 2)
 
 
+class NativeTopicIdNeverReachesTheHostTest(unittest.IsolatedAsyncioTestCase):
+    """A topic's first post carries only the native ``omt_`` id; no path may hand it on."""
+
+    _make_adapter = ForumThreadIdUnificationTest._make_adapter
+    _send_and_get_source = ForumThreadIdUnificationTest._send_and_get_source
+
+    async def _assert_one_om_topic(self, adp, chat_type="group"):
+        root = await self._send_and_get_source(
+            adp, _make_ws_data("om_root9", native_thread="omt_zz", chat_type=chat_type)
+        )
+        reply = await self._send_and_get_source(
+            adp,
+            _make_ws_data(
+                "om_reply9", root_id="om_root9", parent_id="om_root9", native_thread="omt_zz", chat_type=chat_type
+            ),
+        )
+        self.assertEqual((root.thread_id, reply.thread_id), ("om_root9", "om_root9"))
+
+    async def test_chat_info_lookup_fails(self):
+        adp = self._make_adapter()
+        adp.get_chat_info = AsyncMock(return_value=None)
+        await self._assert_one_om_topic(adp)
+
+    async def test_chat_info_reports_a_plain_group(self):
+        await self._assert_one_om_topic(self._make_adapter(forum=False))
+
+    async def test_direct_message_topic(self):
+        await self._assert_one_om_topic(self._make_adapter(), chat_type="p2p")
+
+    async def test_unauthorized_sender_gets_no_native_id_and_no_rest_call(self):
+        adp = self._make_adapter(auth_ok=False)
+        await self._assert_one_om_topic(adp)
+        adp.get_chat_info.assert_not_called()
+
+    async def test_transport_not_connected(self):
+        adp = self._make_adapter()
+        adp.transport = None
+        await self._assert_one_om_topic(adp)
+
+
 if __name__ == "__main__":
     unittest.main()
