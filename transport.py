@@ -748,6 +748,63 @@ class FeishuTransport:
             ok = code == 0 and http_ok
             return FeishuApiResult(ok=ok, code=code, msg=msg, data=data, log_id=log_id)
 
+    async def upload_multipart(
+        self,
+        uri: str,
+        *,
+        fields: dict[str, str],
+        file_field: str,
+        file_name: str,
+        data: bytes,
+        content_type: str = "application/octet-stream",
+    ) -> FeishuApiResult:
+        """Upload multipart/form-data over the pooled httpx client (async, no global SDK lock)."""
+        url = f"{self._resolve_base_url()}{uri}"
+        http = self._ensure_http_client()
+        did_refresh_token = False
+        stale_token: Optional[str] = None
+        rate_retries = 0
+        req_kwargs: dict[str, Any] = {}
+        if not self._custom_http_client:
+            import httpx
+
+            req_kwargs["timeout"] = httpx.Timeout(DEFAULT_SDK_TIMEOUT_S, connect=5.0)
+        while True:
+            token = await self._get_tenant_access_token(stale_token=stale_token)
+            stale_token = None
+            resp = await http.request(
+                "POST",
+                url,
+                headers={"Authorization": f"Bearer {token}"},
+                data=fields,
+                files={file_field: (file_name, data, content_type)},
+                **req_kwargs,
+            )
+            try:
+                payload = resp.json() if resp.content else {}
+            except (TypeError, ValueError):
+                payload = {}
+            if not isinstance(payload, dict):
+                payload = {}
+            http_ok = 200 <= resp.status_code < 300
+            code = _coerce_int_code(payload.get("code"), 0 if http_ok else resp.status_code)
+            if not http_ok and code == 0:
+                code = resp.status_code
+            msg = str(payload.get("msg") or "")
+            if not did_refresh_token and code in _TOKEN_INVALID_CODES:
+                did_refresh_token = True
+                stale_token = token
+                continue
+            if (resp.status_code == 429 or code == 99991400) and rate_retries < _RATE_LIMIT_MAX_RETRIES:
+                rate_retries += 1
+                await asyncio.sleep(_parse_retry_after_delay(resp.headers, rate_retries))
+                continue
+            resp_data = payload.get("data")
+            if not isinstance(resp_data, dict):
+                resp_data = {}
+            log_id = str(resp.headers.get("x-tt-logid") or "")
+            return FeishuApiResult(ok=(code == 0 and http_ok), code=code, msg=msg, data=resp_data, log_id=log_id)
+
     async def stream_message_resource(
         self,
         message_id: str,

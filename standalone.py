@@ -146,7 +146,7 @@ async def standalone_send(
                     )
 
         media_list = list(media_files or ())
-        if media_list:
+        if media_list and getattr(tr, "supports_pooled_http", False) is not True:
             tr.ensure_client()
         for raw_item in media_list:
             # Core passes ``(path, is_voice)`` descriptors; bare path strings stay supported.

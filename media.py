@@ -630,6 +630,28 @@ async def upload_image_bytes(transport: Any, data: bytes) -> Optional[str]:
             len(data),
         )
         return None
+    if (
+        getattr(transport, "supports_pooled_http", False) is True
+        and callable(getattr(transport, "upload_multipart", None))
+    ):
+        ext, mime = _sniff_image_ext_and_mime(data)
+        res = await transport.upload_multipart(
+            "/open-apis/im/v1/images",
+            fields={"image_type": "message"},
+            file_field="image",
+            file_name=f"image{ext}",
+            data=data,
+            content_type=mime,
+        )
+        if not res.ok:
+            logger.warning(
+                "[feishu_card2] Image upload failed code=%s msg=%s",
+                getattr(res, "code", None),
+                getattr(res, "msg", None),
+            )
+            return None
+        return str((getattr(res, "data", None) or {}).get("image_key") or "") or None
+
     from lark_oapi.api.im.v1 import CreateImageRequest, CreateImageRequestBody
 
     client = transport.ensure_client()
@@ -671,6 +693,32 @@ async def upload_file_bytes(
             len(data),
         )
         return None
+    safe_name = _safe_filename(file_name, "attachment.bin")
+    if (
+        getattr(transport, "supports_pooled_http", False) is True
+        and callable(getattr(transport, "upload_multipart", None))
+    ):
+        fields: dict[str, str] = {"file_type": file_type, "file_name": safe_name}
+        if duration_ms is not None and duration_ms > 0:
+            fields["duration"] = str(int(duration_ms))
+        mime, _ = mimetypes.guess_type(safe_name)
+        res = await transport.upload_multipart(
+            "/open-apis/im/v1/files",
+            fields=fields,
+            file_field="file",
+            file_name=safe_name,
+            data=data,
+            content_type=mime or "application/octet-stream",
+        )
+        if not res.ok:
+            logger.warning(
+                "[feishu_card2] File upload failed code=%s msg=%s",
+                getattr(res, "code", None),
+                getattr(res, "msg", None),
+            )
+            return None
+        return str((getattr(res, "data", None) or {}).get("file_key") or "") or None
+
     from lark_oapi.api.im.v1 import CreateFileRequest, CreateFileRequestBody
 
     client = transport.ensure_client()
