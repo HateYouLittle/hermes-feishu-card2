@@ -479,6 +479,9 @@ def _after_open_fence_close(text: str, pos: int, state: Optional[tuple[str, str]
     return len(text)
 
 
+_NON_LF_LINE_SEPS = "\r\x0b\x0c\x1c\x1d\x1e\x85\u2028\u2029"
+
+
 class _FencePrefixIndex:
     """Precomputed O(N) fence-state index providing O(log N) prefix queries.
 
@@ -490,11 +493,16 @@ class _FencePrefixIndex:
         self._text = text
         self._len = len(text)
         self._line_starts: list[int] = []
+        self._line_ends: list[int] = []
+        self._line_starts_with_fence_char: list[bool] = []
         self._state_before: list[Optional[tuple[str, str]]] = []
         self._state_after: list[Optional[tuple[str, str]]] = []
         self._close_end: list[int] = []
         # Fast-path when the entire slice contains no fence markers at all.
         self._has_fence_chars = ("```" in text) or ("~~~" in text)
+        # Fast-path for after_open_fence_close requires pure '\n' line separators so
+        # str.splitlines() boundaries match re.finditer(r"[^\n]*(?:\n|$)") everywhere.
+        self._simple_lines = not any(ch in text for ch in _NON_LF_LINE_SEPS)
         if not self._has_fence_chars or not text:
             return
 
@@ -507,12 +515,18 @@ class _FencePrefixIndex:
         offset = 0
         for raw_line in raw_lines:
             line_idx = len(self._line_starts)
+            next_offset = offset + len(raw_line)
             self._line_starts.append(offset)
+            self._line_ends.append(next_offset)
             st_before = (marker, lang) if in_fence else None
             self._state_before.append(st_before)
 
             line_content = raw_line.rstrip("\r\n")
-            match = FENCE_LINE_RE.match(line_content)
+            stripped_lead = line_content.lstrip(" \t")
+            starts_fence = stripped_lead.startswith(("`", "~"))
+            self._line_starts_with_fence_char.append(starts_fence)
+
+            match = FENCE_LINE_RE.match(line_content) if starts_fence else None
             closed_here = False
             if not in_fence and match:
                 _indent, m, info = match.groups()
@@ -530,7 +544,6 @@ class _FencePrefixIndex:
             st_after = (marker, lang) if in_fence else None
             self._state_after.append(st_after)
             self._close_end.append(self._len)
-            next_offset = offset + len(raw_line)
             if closed_here:
                 for prev_idx in open_span_lines:
                     self._close_end[prev_idx] = next_offset
@@ -567,14 +580,9 @@ class _FencePrefixIndex:
         if idx < 0:
             return None
         line_start = self._line_starts[idx]
-        if clamped == line_start:
+        if clamped == line_start or not self._line_starts_with_fence_char[idx]:
             return self._state_before[idx]
-        # Partial line text[line_start:clamped]: fast-path when no fence delimiter appears in the prefix.
-        partial = self._text[line_start:clamped]
-        if "`" not in partial and "~" not in partial:
-            return self._state_before[idx]
-        # Strip trailing CR/LF just like str.splitlines() does on text[:pos].
-        partial_clean = partial.rstrip("\r\n")
+        partial_clean = self._text[line_start:clamped].rstrip("\r\n")
         return self._advance_line_state(self._state_before[idx], partial_clean)
 
     def after_open_fence_close(self, pos: int) -> int:
@@ -585,14 +593,13 @@ class _FencePrefixIndex:
         clamped = min(max(pos, 0), self._len)
         if clamped >= self._len:
             return self._len
-        idx = bisect.bisect_right(self._line_starts, clamped) - 1
-        if idx >= 0 and self._state_after[idx] == st:
-            # Verify whether the line ends with '\n' (exact parity with text.find("\n", pos) == -1).
-            nl = self._text.find("\n", clamped)
-            if nl < 0:
-                return self._len
-            # Fast-path O(1): only valid when there are no bare '\r' line splits between clamped and nl.
-            if "\r" not in self._text[clamped:nl]:
+        if self._simple_lines:
+            idx = bisect.bisect_right(self._line_starts, clamped) - 1
+            if idx >= 0 and self._state_after[idx] == st:
+                # Match _after_open_fence_close: if current line has no trailing '\n', return len(text).
+                line_end = self._line_ends[idx]
+                if line_end <= clamped or self._text[line_end - 1] != "\n":
+                    return self._len
                 return self._close_end[idx]
         return _after_open_fence_close(self._text, clamped, state=st)
 

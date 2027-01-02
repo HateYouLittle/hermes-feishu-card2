@@ -362,20 +362,20 @@ class CardActionRouter:
         key: Optional[str],
         chat_id: str,
         *,
-        expired_card: Optional[dict[str, Any]],
+        expired_card_factory: Callable[[], Optional[dict[str, Any]]],
         expired_toast: str,
     ) -> Any:
-        """Replay a previously settled card when known, else return an expired-card response."""
+        """Replay a previously settled card when known, else build and return an expired-card response."""
         replay = self._handled_result_response(kind, key, chat_id)
         if replay is not None:
             return replay
         return build_callback_response(
-            card_dict=expired_card,
+            card_dict=expired_card_factory(),
             toast_text=expired_toast,
             toast_type="warning",
         )
 
-    def _get_live_ttl_entry(self, store: OrderedDict[str, Any], key: str) -> Any:
+    def _get_live_ttl_entry(self, store: OrderedDict[str, Any], key: Optional[str]) -> Any:
         """Fetch an unexpired entry from a TTL-keyed store, evicting it if already expired."""
         if not key:
             return None
@@ -1111,7 +1111,7 @@ class CardActionRouter:
                 "picker",
                 picker_id,
                 ctx.chat_id,
-                expired_card=build_clarify_retired_card(t("picker_expired_notice", lang), lang=lang),
+                expired_card_factory=lambda: build_clarify_retired_card(t("picker_expired_notice", lang), lang=lang),
                 expired_toast=t("picker_expired_toast", lang),
             )
 
@@ -1191,7 +1191,7 @@ class CardActionRouter:
                 "picker",
                 picker_id,
                 ctx.chat_id,
-                expired_card=build_clarify_retired_card(t("picker_expired_notice", lang), lang=lang),
+                expired_card_factory=lambda: build_clarify_retired_card(t("picker_expired_notice", lang), lang=lang),
                 expired_toast=t("picker_expired_toast", lang),
             )
 
@@ -1518,7 +1518,7 @@ class CardActionRouter:
                 "vault_code",
                 prompt_id,
                 ctx.chat_id,
-                expired_card=build_vault_code_resolved_card(site="", accepted=False, lang=lang),
+                expired_card_factory=lambda: build_vault_code_resolved_card(site="", accepted=False, lang=lang),
                 expired_toast=t("vault_code_expired_toast", lang),
             )
 

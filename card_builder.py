@@ -585,7 +585,7 @@ def build_static_card(
             {
                 "tag": "column_set",
                 "element_id": validate_element_id("doc_link_bar"),
-                "flex_mode": "bisect",
+                "flex_mode": "stretch",
                 "horizontal_spacing": "8px",
                 "columns": [
                     {

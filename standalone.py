@@ -11,7 +11,12 @@ from typing import Any, Callable, Optional
 
 from gateway.platforms._shared import DeliveryOutcome, request_never_left, send_error
 
-from .card_budget import measure_cardkit_create_bytes, prepare_card_markdown, split_markdown_for_cards
+from .card_budget import (
+    measure_cardkit_create_bytes,
+    open_fence_state_at,
+    prepare_card_markdown,
+    split_markdown_for_cards,
+)
 from .card_builder import build_cron_card
 from .config import DEFAULT_LANGUAGE, normalize_language, parse_bool, resolve_credentials
 from .docx_export import create_feishu_docx_from_markdown
@@ -140,9 +145,17 @@ async def standalone_send(
                     folder_token=docx_folder_token,
                 )
                 if docx_info is not None:
-                    excerpt = message.strip()[:1200].rstrip()
-                    if len(message.strip()) > 1200:
-                        excerpt = f"{excerpt}…"
+                    raw_msg = message.strip()
+                    excerpt = raw_msg[:1200].rstrip()
+                    if len(raw_msg) > 1200:
+                        # Prefer cutting at a newline boundary and close any open code fence cleanly.
+                        nl = excerpt.rfind("\n")
+                        if nl >= 600:
+                            excerpt = excerpt[:nl].rstrip()
+                        fence = open_fence_state_at(excerpt)
+                        if fence is not None:
+                            excerpt = f"{excerpt}\n{fence[0]}"
+                        excerpt = f"{excerpt}\n…"
                     summary_body = (
                         f"{t('standalone_docx_exported_note', lang)}\n\n"
                         f"{prepare_card_markdown(excerpt, max_tables=1, escape_tags=True)}"

@@ -642,10 +642,12 @@ def find_duplicate_element_ids(card: Any) -> list[str]:
         body = node.get("body")
         if isinstance(body, dict) and isinstance(body.get("elements"), list):
             _walk(body["elements"])
-        if isinstance(node.get("elements"), list):
-            _walk(node["elements"])
-        if isinstance(node.get("columns"), list):
-            _walk(node["columns"])
+        for container_key in ("elements", "columns", "actions"):
+            if isinstance(node.get(container_key), list):
+                _walk(node[container_key])
+        for section_key in ("header", "footer"):
+            if isinstance(node.get(section_key), dict):
+                _walk(node[section_key])
 
     _walk(card)
     return dups

@@ -24,8 +24,9 @@ from .config import (
 from .i18n import t
 from .transport import FeishuTransport
 
-_SCOPE_LIST_RE = re.compile(r"\[([a-zA-Z0-9_:.,\-\s]+)\]")
+_SCOPE_LIST_RE = re.compile(r"\[([a-zA-Z0-9_:.,\-\s\"']+)\]")
 _SINGLE_SCOPE_RE = re.compile(r"\b(?:im|cardkit|docx|contact|drive|bitable|wiki):[a-zA-Z0-9_.:-]+\b")
+_STRICT_CHAT_ID_RE = re.compile(r"^oc_[A-Za-z0-9_-]{4,120}$")
 
 _KNOWN_ERROR_HINTS: dict[int, str] = {
     99991672: "doctor_hint_99991672",
@@ -57,10 +58,12 @@ def extract_missing_scopes(msg: str) -> list[str]:
     bracket = _SCOPE_LIST_RE.search(text)
     if bracket:
         for item in bracket.group(1).split(","):
-            tok = item.strip()
-            if tok and ":" in tok and tok not in seen:
+            tok = item.strip().strip("\"'")
+            if tok and _SINGLE_SCOPE_RE.fullmatch(tok) and tok not in seen:
                 seen.add(tok)
                 scopes.append(tok)
+        if scopes:
+            return scopes
     for m in _SINGLE_SCOPE_RE.finditer(text):
         tok = m.group(0).strip()
         if tok and tok not in seen:
@@ -184,7 +187,7 @@ async def run_feishu_doctor(
                 name="dependencies",
                 status="error",
                 summary=t("doctor_deps_missing", lang),
-                hint="pip install 'lark-oapi>=1.6.8,<2' 'httpx>=0.27,<1'",
+                hint="pip install 'lark-oapi>=1.6.8,<2' 'httpx>=0.27,<1' 'requests>=2.31,<3' 'websockets>=12,<16'",
             )
         )
 
@@ -326,12 +329,44 @@ async def run_feishu_doctor(
                 return report
 
         # 6. Bot identity probe (/open-apis/bot/v3/info)
-        probe_bot = getattr(tr, "probe_bot_info_raw", None)
-        if callable(probe_bot):
+        probe_res_fn = getattr(tr, "probe_bot_info_result", None)
+        probe_raw_fn = getattr(tr, "probe_bot_info_raw", None)
+        if callable(probe_res_fn) or callable(probe_raw_fn):
             try:
-                res = await probe_bot()
-                if getattr(res, "ok", False):
-                    bot = (res.data or {}).get("bot") or res.data or {}
+                res = await (probe_res_fn() if callable(probe_res_fn) else probe_raw_fn())
+                if isinstance(res, dict):
+                    bot = res.get("bot") if isinstance(res.get("bot"), dict) else res
+                    app_name = str(bot.get("app_name") or "").strip() or "(unnamed)"
+                    open_id = str(bot.get("open_id") or "").strip() or "(unknown)"
+                    if open_id != "(unknown)" or app_name != "(unnamed)":
+                        report.checks.append(
+                            DoctorCheck(
+                                name="bot_info",
+                                status="ok",
+                                summary=t("doctor_bot_ok", lang, app_name=app_name, open_id=open_id),
+                            )
+                        )
+                    else:
+                        report.checks.append(
+                            DoctorCheck(
+                                name="bot_info",
+                                status="error",
+                                summary=t("doctor_api_failed", lang, endpoint="bot/v3/info", code=-1, msg="empty bot info"),
+                                hint=explain_feishu_error(99991672, "", lang=lang),
+                            )
+                        )
+                elif res is None:
+                    report.checks.append(
+                        DoctorCheck(
+                            name="bot_info",
+                            status="error",
+                            summary=t("doctor_api_failed", lang, endpoint="bot/v3/info", code=-1, msg="probe returned None"),
+                            hint=explain_feishu_error(99991672, "", lang=lang),
+                        )
+                    )
+                elif getattr(res, "ok", False):
+                    data_dict = getattr(res, "data", None) or {}
+                    bot = data_dict.get("bot") if isinstance(data_dict.get("bot"), dict) else data_dict
                     app_name = str(bot.get("app_name") or "").strip() or "(unnamed)"
                     open_id = str(bot.get("open_id") or "").strip() or "(unknown)"
                     report.checks.append(
@@ -362,11 +397,15 @@ async def run_feishu_doctor(
                 )
 
         # 7. Optional home-channel read probe (verifies im:chat:readonly & bot membership)
-        if probe_scopes and creds.home_channel and creds.home_channel.startswith("oc_"):
+        if probe_scopes and creds.home_channel and _STRICT_CHAT_ID_RE.fullmatch(creds.home_channel):
             req_json = getattr(tr, "request_json", None)
             if callable(req_json):
                 try:
-                    res = await req_json("GET", f"/open-apis/im/v1/chats/{creds.home_channel}")
+                    res = await req_json(
+                        "GET",
+                        "/open-apis/im/v1/chats/:chat_id",
+                        paths={"chat_id": creds.home_channel},
+                    )
                     if getattr(res, "ok", False):
                         chat_name = str((res.data or {}).get("name") or creds.home_channel)
                         chat_mode = str((res.data or {}).get("chat_mode") or "group")
@@ -389,7 +428,7 @@ async def run_feishu_doctor(
                         report.checks.append(
                             DoctorCheck(
                                 name="home_channel_scope",
-                                status="warn",
+                                status="error" if code == 99991672 else "warn",
                                 summary=t(
                                     "doctor_api_failed",
                                     lang,

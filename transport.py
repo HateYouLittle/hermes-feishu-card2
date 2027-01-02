@@ -768,6 +768,7 @@ class FeishuTransport:
         did_refresh_token = False
         stale_token: Optional[str] = None
         rate_retries = 0
+        protocol_retried = False
         req_kwargs: dict[str, Any] = {}
         if not self._custom_http_client:
             import httpx
@@ -776,14 +777,20 @@ class FeishuTransport:
         while True:
             token = await self._get_tenant_access_token(stale_token=stale_token)
             stale_token = None
-            resp = await http.request(
-                "POST",
-                url,
-                headers={"Authorization": f"Bearer {token}"},
-                data=fields,
-                files={file_field: (file_name, data, content_type)},
-                **req_kwargs,
-            )
+            try:
+                resp = await http.request(
+                    "POST",
+                    url,
+                    headers={"Authorization": f"Bearer {token}"},
+                    data=fields,
+                    files={file_field: (file_name, data, content_type)},
+                    **req_kwargs,
+                )
+            except Exception as exc:
+                if not protocol_retried and _is_remote_protocol_error(exc):
+                    protocol_retried = True
+                    continue
+                return FeishuApiResult(ok=False, code=-1, msg=str(exc) or type(exc).__name__, data={})
             try:
                 payload = resp.json() if resp.content else {}
             except (TypeError, ValueError):
@@ -991,6 +998,10 @@ class FeishuTransport:
         else:
             resp = await asyncio.to_thread(client.request, req)
         return normalize_base_response(resp)
+
+    async def probe_bot_info_result(self) -> FeishuApiResult:
+        """Fetch /open-apis/bot/v3/info returning the full FeishuApiResult (code/msg/data) for diagnostics."""
+        return await self.request_json("GET", "/open-apis/bot/v3/info")
 
     async def probe_bot_info(self) -> Optional[dict[str, str]]:
         """Fetch bot open_id and display name via /open-apis/bot/v3/info."""

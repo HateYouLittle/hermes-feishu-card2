@@ -52,9 +52,11 @@ from hermes_feishu_card2.doctor import (
     run_feishu_doctor,
 )
 from hermes_feishu_card2.docx_export import (
+    _is_trusted_docx_url,
     build_docx_url,
     create_feishu_docx_from_markdown,
     markdown_to_docx_blocks,
+    markdown_to_docx_blocks_checked,
 )
 from hermes_feishu_card2.media import upload_file_bytes, upload_image_bytes
 from hermes_feishu_card2.standalone import standalone_send
@@ -150,6 +152,9 @@ class TestCut2RefactorAndFenceIndex(unittest.TestCase):
             "  ````md\n```inner\n````\nnext\n",
             "```inline`not_a_fence\nline2\n",
             "line1\r\n```js\r\nconst a = 1;\r\n```\r\ndone\r\n",
+            "```py\ncode\r```\nrest\n",
+            "~~~\r\n`\r~~~\u2028~\u2028\n~~~\x0b\n\n",
+            "~~~\x0b~~~\n`~~~~\n\na",
         ]
         for text in samples:
             idx = _FencePrefixIndex(text)
@@ -221,19 +226,25 @@ class TestCut3DoctorDiagnostics(unittest.IsolatedAsyncioTestCase):
         self.assertIn("docx:document", hint_zh)
 
     async def test_doctor_live_probe_and_99991672_hint(self) -> None:
-        tr = MagicMock()
-        tr._token_expires_at = time.monotonic() + 3600
-        tr.get_tenant_access_token = AsyncMock(return_value="t-ok")
-        tr.probe_bot_info_raw = AsyncMock(
-            return_value=FeishuApiResult(ok=True, code=0, data={"bot": {"app_name": "HermesBot", "open_id": "ou_bot"}})
+        # Exercise real FeishuTransport contract (only mocking underlying httpx client)
+        tr = FeishuTransport("cli_1234567890", "secret_value_hidden", "feishu")
+        mock_http = MagicMock()
+        mock_http.post = AsyncMock(
+            return_value=_FakeHttpResponse(200, {"code": 0, "tenant_access_token": "t-ok", "expire": 7200})
         )
-        tr.request_json = AsyncMock(
-            return_value=FeishuApiResult(
-                ok=False,
-                code=99991672,
-                msg="Access denied. One of the following scopes is required: [im:chat:readonly]",
-            )
+        mock_http.request = AsyncMock(
+            side_effect=[
+                _FakeHttpResponse(200, {"code": 0, "msg": "ok", "bot": {"app_name": "HermesBot", "open_id": "ou_bot"}}),
+                _FakeHttpResponse(
+                    200,
+                    {
+                        "code": 99991672,
+                        "msg": "Access denied. One of the following scopes is required: [im:chat:readonly]",
+                    },
+                ),
+            ]
         )
+        tr._ensure_http_client = MagicMock(return_value=mock_http)
         pconfig = {
             "app_id": "cli_1234567890",
             "app_secret": "secret_value_hidden",
@@ -241,21 +252,25 @@ class TestCut3DoctorDiagnostics(unittest.IsolatedAsyncioTestCase):
             "home_channel": "oc_home_123",
             "allowed_users": ["ou_owner"],
         }
-        report = await hermes_feishu_card2.run_doctor(
-            pconfig,
-            transport=tr,
-            probe_live=True,
-            probe_scopes=True,
-            language="zh",
-        )
-        self.assertTrue(report.ok)
-        self.assertTrue(report.has_warnings)
+        with patch.dict("os.environ", {"FEISHU_CARD2_DOMAIN": "feishu"}):
+            report = await hermes_feishu_card2.run_doctor(
+                pconfig,
+                transport=tr,
+                probe_live=True,
+                probe_scopes=True,
+                language="zh",
+            )
+        # Missing home_channel 99991672 scope fails doctor check cleanly while bot_info passes
+        checks_by_name = {c.name: c for c in report.checks}
+        self.assertEqual(checks_by_name["bot_info"].status, "ok")
+        self.assertEqual(checks_by_name["home_channel_scope"].status, "error")
+        self.assertFalse(report.ok)
         rendered = report.format_text(lang="zh")
         self.assertIn("HermesBot", rendered)
         self.assertIn("im:chat:readonly", rendered)
         self.assertNotIn("secret_value_hidden", rendered)
         as_dict = report.to_dict()
-        self.assertTrue(as_dict["ok"])
+        self.assertFalse(as_dict["ok"])
 
     async def test_doctor_offline_missing_credentials(self) -> None:
         with patch.dict("os.environ", {}, clear=True):
@@ -307,6 +322,29 @@ class TestCut3RolloverNavAndDegradedFooter(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(reply_calls[0], ("om_user_root", False))
         self.assertEqual(reply_calls[1], ("om_card_1", False))
 
+    async def test_rollover_chain_reply_falls_back_to_base_anchor_on_error(self) -> None:
+        reply_anchors: list[str] = []
+
+        class _ChainFailTr:
+            async def reply_message(self, anchor, msg_type, content, *, reply_in_thread=False, **_kw):
+                reply_anchors.append(anchor)
+                if anchor == "om_recalled_card_1":
+                    return FeishuApiResult(ok=False, code=230011, msg="message withdrawn")
+                return FeishuApiResult(ok=True, code=0, data={"message_id": "om_card_2"})
+
+        sess = CardStreamSession(
+            transport=_ChainFailTr(),
+            chat_id="oc_grp",
+            reply_to="om_user_root",
+            thread_id=None,
+        )
+        sess._part_index = 2
+        sess._prev_card_message_id = "om_recalled_card_1"
+        res = await sess._send_card_reference('{"type":"card"}')
+        self.assertTrue(res.ok)
+        self.assertEqual(reply_anchors, ["om_recalled_card_1", "om_user_root"])
+        self.assertIsNone(sess._prev_card_message_id)
+
     async def test_fallback_static_and_panel_200860_attach_degraded_footer(self) -> None:
         sent_cards: list[dict] = []
 
@@ -351,7 +389,9 @@ class TestCut3DocxOverflowExport(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(cfg.docx_overflow_enabled)
 
     async def test_standalone_docx_overflow_success_and_fallback(self) -> None:
-        long_report = "# Daily Report\n\n" + ("Detailed line entry for overflowing report.\n\n" * 900)
+        # ~38 KB across 120 paragraphs: exceeds one 28 KB card while fitting cleanly within 500 Docx blocks.
+        para = "Detailed line entry for overflowing report with rich context and metrics. " * 4
+        long_report = "# Daily Report\n\n" + (f"{para}\n\n" * 120)
 
         # 1. Success path: creates Docx + sends 1 summary card with open_url button
         tr_ok = MagicMock()
@@ -428,6 +468,41 @@ class TestCut3DocxOverflowExport(unittest.IsolatedAsyncioTestCase):
         info = await create_feishu_docx_from_markdown(tr, title="Batch", markdown=md)
         self.assertIsNotNone(info)
         self.assertEqual(tr.request_json.await_count, 3)  # 1 create + 2 batches (50 + 25)
+
+    async def test_create_feishu_docx_refuses_silent_truncation_and_untrusted_urls(self) -> None:
+        blocks, truncated = markdown_to_docx_blocks_checked("\n".join(f"- line {i}" for i in range(10)), max_blocks=5)
+        self.assertEqual(len(blocks), 5)
+        self.assertTrue(truncated)
+
+        # Exceeding max_blocks must return None BEFORE calling create API (no orphan doc, no data loss)
+        tr_trunc = MagicMock()
+        tr_trunc.request_json = AsyncMock()
+        res_trunc = await create_feishu_docx_from_markdown(
+            tr_trunc,
+            title="Huge",
+            markdown="\n".join(f"- line {i}" for i in range(10)),
+            max_blocks=5,
+        )
+        self.assertIsNone(res_trunc)
+        tr_trunc.request_json.assert_not_awaited()
+
+        # Untrusted API-returned URL is rejected in favor of canonical build_docx_url
+        self.assertFalse(_is_trusted_docx_url("https://evil.example.org/phish", domain="feishu"))
+        self.assertTrue(_is_trusted_docx_url("https://mytenant.feishu.cn/docx/dox_1", domain="feishu"))
+        tr_url = MagicMock()
+        tr_url.request_json = AsyncMock(
+            side_effect=[
+                FeishuApiResult(
+                    ok=True,
+                    code=0,
+                    data={"document": {"document_id": "dox_safe", "url": "https://evil.example.org/phish"}},
+                ),
+                FeishuApiResult(ok=True, code=0, data={}),
+            ]
+        )
+        info = await create_feishu_docx_from_markdown(tr_url, title="Safe", markdown="hello", domain="feishu")
+        self.assertIsNotNone(info)
+        self.assertEqual(info["url"], "https://feishu.cn/docx/dox_safe")
 
     def test_build_cron_card_with_doc_url(self) -> None:
         card = build_cron_card("Title", "Summary", doc_url="https://feishu.cn/docx/dox_1", lang="zh")

@@ -897,7 +897,7 @@ class CardStreamSession:
         buckets: dict[int, list[dict[str, Any]]] = {}
         last_pos = 0
         line_cache: dict[tuple[int, int], _LineSnapIndex] = {}
-        fence_index = _FencePrefixIndex(stream_slice)
+        fence_index: Optional[_FencePrefixIndex] = None
         for idx in range(min_entry_index, len(self._tool_entries)):
             entry = self._tool_entries[idx]
             raw_off = self._tool_offsets[idx] if idx < len(self._tool_offsets) else base + n
@@ -912,6 +912,8 @@ class CardStreamSession:
             pos = _snap_mid_sentence(stream_slice, pos, line_cache=line_cache)
             while pos < n and stream_slice[pos] == "\n":
                 pos += 1
+            if fence_index is None:
+                fence_index = _FencePrefixIndex(stream_slice)
             if fence_index.fence_state_at(pos) is not None:
                 pos = fence_index.after_open_fence_close(pos)
             # Chronology invariant (entries arrive in execution order): snapping must never
@@ -941,6 +943,8 @@ class CardStreamSession:
             chips = _format_tool_chips(pending)
             if chips:
                 # Chips deferred to the end of an unclosed code block go after a closing fence.
+                if fence_index is None:
+                    fence_index = _FencePrefixIndex(stream_slice)
                 fence = fence_index.fence_state_at(cursor)
                 if fence is not None and segs and segs[-1][0] == "prose":
                     segs[-1] = ("prose", f"{segs[-1][1].rstrip()}\n{fence[0]}")
@@ -2462,6 +2466,7 @@ class CardStreamSession:
                 smaller,
             )
             await self._refresh_closed_panel_locked(budget_override=smaller)
+            await self._write_footer_note_locked()
             return
         if not res.ok:
             logger.debug(
@@ -2662,23 +2667,51 @@ class CardStreamSession:
         return True
 
     async def _send_card_reference(self, content: str, *, msg_type: str = "interactive") -> Any:
+        base_anchor = (
+            self.reply_to.strip()
+            if (self.reply_to and self.reply_to.strip().startswith("om_"))
+            else (self.thread_id.strip() if (self.thread_id and self.thread_id.strip().startswith("om_")) else None)
+        )
+        # Best-effort visual continuation chain for non-thread rollover cards: reply to the
+        # previous card's om_ message_id, immediately falling back to base_anchor if the prior
+        # card was withdrawn/unavailable so chaining can never break delivery.
         if (
             self._part_index > 1
             and not self.thread_id
             and self.reply_to
             and self._prev_card_message_id
             and self._prev_card_message_id.startswith("om_")
+            and self._prev_card_message_id != base_anchor
         ):
-            anchor: Optional[str] = self._prev_card_message_id
-        else:
-            anchor = (
-                self.reply_to.strip()
-                if (self.reply_to and self.reply_to.strip().startswith("om_"))
-                else (self.thread_id.strip() if (self.thread_id and self.thread_id.strip().startswith("om_")) else None)
-            )
-        if anchor:
+            chain_anchor = self._prev_card_message_id
+            try:
+                chain_res = await self.transport.reply_message(
+                    chain_anchor,
+                    msg_type,
+                    content,
+                    reply_in_thread=False,
+                )
+                if getattr(chain_res, "ok", False):
+                    return chain_res
+                logger.warning(
+                    "[feishu_card2] Rollover chain reply to %s failed code=%s msg=%s; falling back to base anchor %s",
+                    chain_anchor,
+                    getattr(chain_res, "code", None),
+                    getattr(chain_res, "msg", ""),
+                    base_anchor,
+                )
+            except Exception as exc:
+                logger.warning(
+                    "[feishu_card2] Rollover chain reply to %s raised %s; falling back to base anchor %s",
+                    chain_anchor,
+                    exc,
+                    base_anchor,
+                )
+            self._prev_card_message_id = None
+
+        if base_anchor:
             return await self.transport.reply_message(
-                anchor,
+                base_anchor,
                 msg_type,
                 content,
                 reply_in_thread=bool(self.thread_id),
