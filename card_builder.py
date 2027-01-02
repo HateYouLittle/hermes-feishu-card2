@@ -8,10 +8,10 @@ from datetime import datetime
 from typing import Any, Callable, Optional
 
 from .card_budget import (
-    _open_fence_state_at,
     escape_lark_tag_openers,
     measure_card_envelope_bytes,
     neutralize_invalid_user_tags,
+    open_fence_state_at,
     prepare_card_markdown,
     sanitize_card_schema2,
     validate_element_id,
@@ -461,14 +461,14 @@ def _escape_feishu_tags_and_links(text: str) -> str:
 
 def _close_open_fence(markdown_text: str) -> str:
     """Append a matching closing fence if truncation sliced through a fenced code block."""
-    state = _open_fence_state_at(markdown_text)
+    state = open_fence_state_at(markdown_text)
     if state is None:
         return markdown_text
     marker, _lang = state
     return f"{markdown_text.rstrip()}\n{marker}"
 
 
-def _fit_markdown_element_to_budget(
+def _fit_card_to_budget(
     card: dict[str, Any],
     *,
     element_idx: int,
@@ -496,6 +496,9 @@ def _fit_markdown_element_to_budget(
             high = mid - 1
     target["content"] = render_for_len(best)
     return card
+
+
+_fit_markdown_element_to_budget = _fit_card_to_budget  # backward-compatible alias
 
 
 def build_settings_payload(
@@ -833,16 +836,14 @@ def build_approval_resolved_card(
         summary=f"{decision_label}: {raw_command[:40]}",
         prepare_markdown=False,
     )
-    if measure_card_envelope_bytes(card) > MAX_CARD_BYTES:
-        _fit_markdown_element_to_budget(
-            card,
-            element_idx=0,
-            max_source_len=len(raw_command),
-            render_for_len=lambda n: _render_resolved_md(
-                f"{raw_command[:n].rstrip()}\n{trunc_notice}" if n < len(raw_command) else raw_command
-            ),
-        )
-    return card
+    return _fit_card_to_budget(
+        card,
+        element_idx=0,
+        max_source_len=len(raw_command),
+        render_for_len=lambda n: _render_resolved_md(
+            f"{raw_command[:n].rstrip()}\n{trunc_notice}" if n < len(raw_command) else raw_command
+        ),
+    )
 
 
 CLARIFY_MULTI_CHECKER_LIMIT = 12
@@ -1117,19 +1118,17 @@ def build_clarify_card(
         "body": {"elements": elements},
     }
     card = sanitize_card_schema2(card)
-    if measure_card_envelope_bytes(card) > MAX_CARD_BYTES:
-        _fit_markdown_element_to_budget(
-            card,
-            element_idx=0,
-            max_source_len=len(raw_question),
-            render_for_len=lambda n: (
-                f"{_escape_untrusted_block(raw_question[:n])}\n\n{trunc_notice}"
-                if n < len(raw_question)
-                else _escape_untrusted_block(raw_question)
-            )
-            or " ",
+    return _fit_card_to_budget(
+        card,
+        element_idx=0,
+        max_source_len=len(raw_question),
+        render_for_len=lambda n: (
+            f"{_escape_untrusted_block(raw_question[:n])}\n\n{trunc_notice}"
+            if n < len(raw_question)
+            else _escape_untrusted_block(raw_question)
         )
-    return card
+        or " ",
+    )
 
 
 def build_clarify_resolved_card(
@@ -1527,17 +1526,15 @@ def build_choice_picker_card(
         "body": {"elements": elements},
     }
     card = sanitize_card_schema2(card)
-    if measure_card_envelope_bytes(card) > MAX_CARD_BYTES:
-        _fit_markdown_element_to_budget(
-            card,
-            element_idx=0,
-            max_source_len=len(resolved_title),
-            render_for_len=lambda n: _render_cp_info(
-                resolved_title[:n].rstrip(),
-                truncated=n < len(resolved_title),
-            ),
-        )
-    return card
+    return _fit_card_to_budget(
+        card,
+        element_idx=0,
+        max_source_len=len(resolved_title),
+        render_for_len=lambda n: _render_cp_info(
+            resolved_title[:n].rstrip(),
+            truncated=n < len(resolved_title),
+        ),
+    )
 
 
 def build_picker_resolved_card(
@@ -1652,18 +1649,16 @@ def build_slash_confirm_card(
         },
     }
     card = sanitize_card_schema2(card)
-    if measure_card_envelope_bytes(card) > MAX_CARD_BYTES:
-        def _render_sc_body(n: int) -> str:
-            safe_part = _close_open_fence(_escape_feishu_tags(raw_message[:n].rstrip()))
-            return (f"{safe_part}\n\n{trunc_notice}" if n < len(raw_message) else safe_part) or " "
+    def _render_sc_body(n: int) -> str:
+        safe_part = _close_open_fence(_escape_feishu_tags(raw_message[:n].rstrip()))
+        return (f"{safe_part}\n\n{trunc_notice}" if n < len(raw_message) else safe_part) or " "
 
-        _fit_markdown_element_to_budget(
-            card,
-            element_idx=0,
-            max_source_len=len(raw_message),
-            render_for_len=_render_sc_body,
-        )
-    return card
+    return _fit_card_to_budget(
+        card,
+        element_idx=0,
+        max_source_len=len(raw_message),
+        render_for_len=_render_sc_body,
+    )
 
 
 def build_slash_confirm_resolved_card(
@@ -1704,8 +1699,8 @@ def build_slash_confirm_resolved_card(
         summary=summary[:60],
         prepare_markdown=False,
     )
-    if clean_result and measure_card_envelope_bytes(card) > MAX_CARD_BYTES:
-        _fit_markdown_element_to_budget(
+    if clean_result:
+        _fit_card_to_budget(
             card,
             element_idx=0,
             max_source_len=len(clean_result),
@@ -1893,22 +1888,20 @@ def build_update_prompt_card(
         },
     }
     card = sanitize_card_schema2(card)
-    if measure_card_envelope_bytes(card) > MAX_CARD_BYTES:
-        def _render_update_md(n: int) -> str:
-            seg = (
-                f"{_close_open_fence(raw_prompt[:n].rstrip())}\n\n{trunc_notice}"
-                if n < len(raw_prompt)
-                else raw_prompt
-            )
-            return f"{prepare_card_markdown(seg, escape_tags=True, allow_mentions=False)}{hint}".strip() or " "
-
-        _fit_markdown_element_to_budget(
-            card,
-            element_idx=0,
-            max_source_len=len(raw_prompt),
-            render_for_len=_render_update_md,
+    def _render_update_md(n: int) -> str:
+        seg = (
+            f"{_close_open_fence(raw_prompt[:n].rstrip())}\n\n{trunc_notice}"
+            if n < len(raw_prompt)
+            else raw_prompt
         )
-    return card
+        return f"{prepare_card_markdown(seg, escape_tags=True, allow_mentions=False)}{hint}".strip() or " "
+
+    return _fit_card_to_budget(
+        card,
+        element_idx=0,
+        max_source_len=len(raw_prompt),
+        render_for_len=_render_update_md,
+    )
 
 
 def build_update_prompt_resolved_card(

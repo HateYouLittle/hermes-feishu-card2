@@ -22,7 +22,8 @@ from typing import Any, Callable, Optional
 from .config import MAX_CARD_BYTES, MAX_CARD_ELEMENTS, MAX_CARD_TABLES
 
 ELEMENT_ID_RE = re.compile(r"^[a-zA-Z][a-zA-Z0-9_]{0,19}$")
-_FENCE_LINE_RE = re.compile(r"^([ \t]*)(`{3,}|~{3,})([^\n]*)$")
+FENCE_LINE_RE = re.compile(r"^([ \t]*)(`{3,}|~{3,})([^\n]*)$")
+_FENCE_LINE_RE = FENCE_LINE_RE  # backward-compatible alias
 # Match both multi-column (| a | b |) and single-column (| --- |) GFM pipe table separator rows,
 # requiring at least one pipe so plain horizontal rules (`---`) never match.
 # Applied to the stripped line after a character-set precheck: no leading/trailing ``\s*`` pair
@@ -40,9 +41,12 @@ def _is_table_separator(line: str) -> bool:
 _HEADING_RE = re.compile(r"^#{1,6}\s+")
 
 
-def _is_valid_fence_open(marker: str, info: str) -> bool:
+def is_valid_fence_open(marker: str, info: str) -> bool:
     """CommonMark rule: backtick code fence info strings cannot contain backticks."""
     return not (marker.startswith("`") and "`" in info)
+
+
+_is_valid_fence_open = is_valid_fence_open  # backward-compatible alias
 
 
 def validate_element_id(element_id: str) -> str:
@@ -614,6 +618,39 @@ def count_card_elements(node: Any, *, inside_collapsible: bool = False) -> int:
     return total
 
 
+def find_duplicate_element_ids(card: Any) -> list[str]:
+    """Return duplicate ``element_id`` values found anywhere in a Card JSON 2.0 tree (in first-duplicate order)."""
+    seen: set[str] = set()
+    dups: list[str] = []
+    dup_seen: set[str] = set()
+
+    def _walk(node: Any) -> None:
+        if isinstance(node, list):
+            for item in node:
+                _walk(item)
+            return
+        if not isinstance(node, dict):
+            return
+        eid = node.get("element_id")
+        if isinstance(eid, str) and eid:
+            if eid in seen:
+                if eid not in dup_seen:
+                    dup_seen.add(eid)
+                    dups.append(eid)
+            else:
+                seen.add(eid)
+        body = node.get("body")
+        if isinstance(body, dict) and isinstance(body.get("elements"), list):
+            _walk(body["elements"])
+        if isinstance(node.get("elements"), list):
+            _walk(node["elements"])
+        if isinstance(node.get("columns"), list):
+            _walk(node["columns"])
+
+    _walk(card)
+    return dups
+
+
 def sanitize_card_schema2(card: dict[str, Any]) -> dict[str, Any]:
     """Validate and enforce Schema 2.0 invariants (no ``wide_screen_mode``, valid element IDs)."""
     cleaned = copy.deepcopy(card)
@@ -639,16 +676,16 @@ def measure_cardkit_create_bytes(card: dict[str, Any]) -> int:
     return len(json.dumps(envelope, ensure_ascii=False).encode("utf-8"))
 
 
-def _open_fence_state_at(text: str) -> Optional[tuple[str, str]]:
+def open_fence_state_at(text: str) -> Optional[tuple[str, str]]:
     """Return ``(fence_marker, lang)`` if ``text`` ends inside an unclosed code fence."""
     in_fence = False
     marker = "```"
     lang = ""
     for line in text.splitlines():
-        match = _FENCE_LINE_RE.match(line)
+        match = FENCE_LINE_RE.match(line)
         if not in_fence and match:
             _indent, m, info = match.groups()
-            if _is_valid_fence_open(m, info):
+            if is_valid_fence_open(m, info):
                 in_fence = True
                 marker = m
                 lang = info.strip()
@@ -660,7 +697,10 @@ def _open_fence_state_at(text: str) -> Optional[tuple[str, str]]:
     return (marker, lang) if in_fence else None
 
 
-def _active_table_header_at(text: str, tail_text: Optional[str] = None) -> Optional[str]:
+_open_fence_state_at = open_fence_state_at  # backward-compatible alias
+
+
+def active_table_header_at(text: str, tail_text: Optional[str] = None) -> Optional[str]:
     """If ``text`` ends inside an ongoing Markdown pipe table, return ``header\\nseparator``.
 
     When ``tail_text`` is supplied, only returns a carry-over header if ``tail_text``
@@ -698,6 +738,9 @@ def _active_table_header_at(text: str, tail_text: Optional[str] = None) -> Optio
     if start + 1 < len(lines) and _is_table_header_pair(lines, start):
         return f"{lines[start]}\n{lines[start + 1]}"
     return None
+
+
+_active_table_header_at = active_table_header_at  # backward-compatible alias
 
 
 def _candidate_break_positions_tiered(text: str) -> tuple[list[int], list[int]]:
