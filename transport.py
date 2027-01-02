@@ -666,6 +666,10 @@ class FeishuTransport:
             self._token_expires_at = time.monotonic() + max(60, expire_s - 300)
             return token
 
+    async def get_tenant_access_token(self, *, force_refresh: bool = False) -> str:
+        """Public accessor returning a cached or freshly fetched tenant_access_token."""
+        return await self._get_tenant_access_token(force_refresh=force_refresh)
+
     async def aclose(self) -> None:
         """Close the persistent httpx AsyncClient pool."""
         http = self._http_client
@@ -747,6 +751,70 @@ class FeishuTransport:
             log_id = str(resp.headers.get("x-tt-logid") or "")
             ok = code == 0 and http_ok
             return FeishuApiResult(ok=ok, code=code, msg=msg, data=data, log_id=log_id)
+
+    async def upload_multipart(
+        self,
+        uri: str,
+        *,
+        fields: dict[str, str],
+        file_field: str,
+        file_name: str,
+        data: bytes,
+        content_type: str = "application/octet-stream",
+    ) -> FeishuApiResult:
+        """Upload multipart/form-data over the pooled httpx client (async, no global SDK lock)."""
+        url = f"{self._resolve_base_url()}{uri}"
+        http = self._ensure_http_client()
+        did_refresh_token = False
+        stale_token: Optional[str] = None
+        rate_retries = 0
+        protocol_retried = False
+        req_kwargs: dict[str, Any] = {}
+        if not self._custom_http_client:
+            import httpx
+
+            req_kwargs["timeout"] = httpx.Timeout(DEFAULT_SDK_TIMEOUT_S, connect=5.0)
+        while True:
+            token = await self._get_tenant_access_token(stale_token=stale_token)
+            stale_token = None
+            try:
+                resp = await http.request(
+                    "POST",
+                    url,
+                    headers={"Authorization": f"Bearer {token}"},
+                    data=fields,
+                    files={file_field: (file_name, data, content_type)},
+                    **req_kwargs,
+                )
+            except Exception as exc:
+                if not protocol_retried and _is_remote_protocol_error(exc):
+                    protocol_retried = True
+                    continue
+                return FeishuApiResult(ok=False, code=-1, msg=str(exc) or type(exc).__name__, data={})
+            try:
+                payload = resp.json() if resp.content else {}
+            except (TypeError, ValueError):
+                payload = {}
+            if not isinstance(payload, dict):
+                payload = {}
+            http_ok = 200 <= resp.status_code < 300
+            code = _coerce_int_code(payload.get("code"), 0 if http_ok else resp.status_code)
+            if not http_ok and code == 0:
+                code = resp.status_code
+            msg = str(payload.get("msg") or "")
+            if not did_refresh_token and code in _TOKEN_INVALID_CODES:
+                did_refresh_token = True
+                stale_token = token
+                continue
+            if (resp.status_code == 429 or code == 99991400) and rate_retries < _RATE_LIMIT_MAX_RETRIES:
+                rate_retries += 1
+                await asyncio.sleep(_parse_retry_after_delay(resp.headers, rate_retries))
+                continue
+            resp_data = payload.get("data")
+            if not isinstance(resp_data, dict):
+                resp_data = {}
+            log_id = str(resp.headers.get("x-tt-logid") or "")
+            return FeishuApiResult(ok=(code == 0 and http_ok), code=code, msg=msg, data=resp_data, log_id=log_id)
 
     async def stream_message_resource(
         self,
@@ -930,6 +998,10 @@ class FeishuTransport:
         else:
             resp = await asyncio.to_thread(client.request, req)
         return normalize_base_response(resp)
+
+    async def probe_bot_info_result(self) -> FeishuApiResult:
+        """Fetch /open-apis/bot/v3/info returning the full FeishuApiResult (code/msg/data) for diagnostics."""
+        return await self.request_json("GET", "/open-apis/bot/v3/info")
 
     async def probe_bot_info(self) -> Optional[dict[str, str]]:
         """Fetch bot open_id and display name via /open-apis/bot/v3/info."""

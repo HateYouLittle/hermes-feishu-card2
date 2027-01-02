@@ -66,6 +66,7 @@ hermes config set streaming.enabled true
    - `im:chat:readonly` (chat metadata & `chat_mode` resolution)
    - `im:chat.members:read` (optional): for **authorized senders in group chats only** (never DMs, never before mention/allowlist gating), call `GET /open-apis/im/v1/chats/:chat_id/members` at most once per chat per `user_names_ttl_seconds` (single-flight, with per-chat failure cooldown) to resolve human display names for shared-session `[sender]` labels. Names (and known group membership) also feed a strictly **chat-scoped** `@name` → `open_id` resolver (DMs and unknown chats resolve to empty; never falls back across chats). Missing scope fails open with `unknown:<id>` labels. Never calls the contact API. Display names are presentation-only; authorization always keys on `open_id`.
    - `cardkit:card:write`, `cardkit:card:read` (required for CardKit v1 streaming cards)
+   - `docx:document` (optional; only used when `docx_overflow_enabled: true` is explicitly enabled to export overflowing standalone/Cron reports to a Feishu Docx; missing scope falls back cleanly to multi-card splitting)
 3. Under **Events & Callbacks**, choose **Receive events via persistent WebSocket connection**:
    - Event subscription: `im.message.receive_v1`
    - Callback subscription: `card.action.trigger`
@@ -189,6 +190,7 @@ hermes config set plugins.entries.feishu-card2.settings.footer_stats false
   - `im:chat:readonly`: call `GET /open-apis/im/v1/chats/:chat_id` solely to read chat display name and `chat_mode` (`p2p` vs `group` vs `topic`) for access-control and thread routing; never lists or scans unrelated chat histories.
   - `cardkit:card:read`, `cardkit:card:write`: create and stream updates to CardKit v1 cards created by this bot.
   - `im:message`, `im:message:send_as_bot`, `im:message.reactions:write_only` (optional): send/reply/patch/recall bot replies and optionally toggle `Typing` / `CrossMark` processing reactions on inbound messages.
+  - `docx:document` (optional, opt-in): only invoked when `docx_overflow_enabled: true` and a standalone/Cron report exceeds one card, calling `POST /open-apis/docx/v1/documents` and appending Markdown blocks so a single summary card with a document link can be sent; any permission error falls back to standard multi-card splitting.
 - **Credentials & access control**: Reads `FEISHU_CARD2_APP_ID`, `FEISHU_CARD2_APP_SECRET`, and optional `FEISHU_CARD2_*` settings exclusively via Hermes's profile-scoped config/secret helpers (`extra_or_secret`), never directly from `.env` files or other tools' credential stores.
 - **File, local media tools & interactive state**: Downloads inbound media into Hermes's temp/media cache directory; uploads explicit `MEDIA:/absolute/path/to/file` attachments referenced in agent replies (with 10 MB image / 30 MB file pre-upload checks); fetches outbound image URLs through Hermes's SSRF-checked HTTP client (`platform_http_client`) with streaming byte limits; invokes local `ffmpeg` / `ffprobe` via `subprocess.run` (when installed on `PATH`, without shell interpolation) solely to transcode non-Opus voice clips, probe audio/video duration, and extract MP4 cover frames; handles author-only 2FA/OTP `vault_code` forms strictly in memory (password-masked input, never logged or echoed); and writes `"y"`/`"n"` atomically to `HERMES_HOME/.update_response` (validated against `HERMES_HOME/.update_pending.json` and `update_prompt_refusal`) when an authorized user answers a gateway `/update` prompt card.
 - **Telemetry & updates**: Zero telemetry or usage reporting; no self-updating code; no runtime monkey-patching of Hermes core or `lark-oapi` module globals.
@@ -295,6 +297,7 @@ FEISHU_E2E_CHAT_ID=oc_xxx \
      - `im:message.reactions:write_only`（可选）：处理中 `Typing` / 失败 `CrossMark` 状态表情回复。
      - `im:resource`：对已鉴权发送者下载入站图片/文件/音频/视频到本地缓存，以及上传出站媒体。
      - `cardkit:card:write`：创建并流式刷新本机器人发出的 CardKit v1 卡片。
+     - `docx:document`（可选，默认关闭）：仅在显式开启 `docx_overflow_enabled: true` 且定时/独立长报告超出单卡预算时调用 `POST /open-apis/docx/v1/documents` 导出为飞书云文档并发送摘要卡片与直达按钮；未开通权限时自动回退为多卡拆分。
 3. 在「事件与回调」中选择 **使用长连接接收事件（WebSocket）**：
    - 订阅事件：`im.message.receive_v1`
    - 订阅回调：`card.action.trigger`

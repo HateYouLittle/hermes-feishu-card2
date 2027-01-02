@@ -1,0 +1,64 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  lint-and-manifest:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install lint tools and manifest deps
+        run: python -m pip install --upgrade pip pyyaml ruff
+      - name: Compile-check all Python modules
+        run: python -m compileall -q .
+      - name: Lint fatal syntax/name errors (ruff)
+        run: ruff check --select E9,F63,F7,F82 .
+      - name: Validate plugin.yaml and pyproject.toml parity
+        run: |
+          python - <<'PY'
+          import pathlib, tomllib, yaml
+          manifest = yaml.safe_load(pathlib.Path("plugin.yaml").read_text(encoding="utf-8"))
+          pyproject = tomllib.loads(pathlib.Path("pyproject.toml").read_text(encoding="utf-8"))
+          assert manifest["version"] == pyproject["project"]["version"], (
+              f"Version mismatch: plugin.yaml={manifest['version']} vs pyproject.toml={pyproject['project']['version']}"
+          )
+          assert manifest.get("name") == "feishu-card2"
+          assert manifest.get("kind") == "platform"
+          print(f"Manifest OK: {manifest['name']} v{manifest['version']}")
+          PY
+
+  unittest:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Checkout Hermes Agent host runtime (shallow)
+        uses: actions/checkout@v4
+        with:
+          repository: NousResearch/hermes-agent
+          path: .ci-hermes-agent
+          fetch-depth: 1
+      - name: Install plugin and host test dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install "lark-oapi>=1.6.8,<2" "httpx>=0.27,<1" "requests>=2.28,<3" "websockets>=11,<17" \
+            pyyaml ruamel.yaml pydantic python-dotenv packaging psutil rich click croniter jinja2 truststore tomli-w openai
+      - name: Run full unittest suite
+        env:
+          PYTHONPATH: .ci-hermes-agent
+        run: python -m unittest discover -s tests

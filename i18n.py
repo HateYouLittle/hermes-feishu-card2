@@ -53,6 +53,22 @@ MESSAGES: dict[str, dict[str, str]] = {
         "en": "Continued ({part})",
         "zh": "续答（{part}）",
     },
+    "stream_cont_nav_hint": {
+        "en": "↑ Continued from Part {prev_part}",
+        "zh": "↑ 接第 {prev_part} 部分",
+    },
+    "stream_degraded_static": {
+        "en": "Notice: switched to static card delivery due to Feishu streaming limits",
+        "zh": "提示：因飞书流式更新受限，已自动降级为静态卡片发送",
+    },
+    "stream_degraded_simplified": {
+        "en": "Notice: simplified formatting applied to stay within Feishu card limits",
+        "zh": "提示：为满足飞书卡片限制，已自动简化排版格式",
+    },
+    "stream_degraded_panel_trimmed": {
+        "en": "Panel condensed (size limit)",
+        "zh": "过程面板已精简（体积上限）",
+    },
     "stream_part_summary": {
         "en": "Reply part {part}",
         "zh": "第 {part} 段回复",
@@ -181,6 +197,139 @@ MESSAGES: dict[str, dict[str, str]] = {
     "standalone_empty_message": {
         "en": "(empty message)",
         "zh": "(空消息)",
+    },
+    "standalone_docx_exported_note": {
+        "en": "Full report exceeded single-card size limit and was exported to a Feishu Docx.",
+        "zh": "完整报告超出单张卡片体积限制，已自动导出为飞书云文档。",
+    },
+    "standalone_docx_open_button": {
+        "en": "📄 Open Full Report",
+        "zh": "📄 查看完整云文档",
+    },
+    # Doctor diagnostics
+    "doctor_report_header": {
+        "en": "Feishu Card 2.0 Doctor (domain={domain}, app_id={app_id})",
+        "zh": "Feishu Card 2.0 自检报告（domain={domain}，app_id={app_id}）",
+    },
+    "doctor_hint_prefix": {
+        "en": "Hint:",
+        "zh": "建议：",
+    },
+    "doctor_verdict_ok": {
+        "en": "Result: PASS",
+        "zh": "结论：通过",
+    },
+    "doctor_verdict_fail": {
+        "en": "Result: FAIL (see errors above)",
+        "zh": "结论：存在错误，请按上方提示修复",
+    },
+    "doctor_deps_ok": {
+        "en": "Runtime dependencies (lark-oapi, httpx) available",
+        "zh": "运行依赖（lark-oapi、httpx）已就绪",
+    },
+    "doctor_deps_missing": {
+        "en": "Missing required Python packages (lark-oapi or httpx)",
+        "zh": "缺少必需的 Python 依赖（lark-oapi 或 httpx）",
+    },
+    "doctor_creds_ok": {
+        "en": "Credentials configured ({app_id}, domain={domain})",
+        "zh": "凭证已配置（{app_id}，区域={domain}）",
+    },
+    "doctor_creds_warn_prefix": {
+        "en": "Credentials set ({app_id}, domain={domain}), but App ID does not start with 'cli_'",
+        "zh": "凭证已配置（{app_id}，区域={domain}），但 App ID 未以 'cli_' 开头",
+    },
+    "doctor_creds_injected": {
+        "en": "Using injected transport (domain={domain})",
+        "zh": "使用注入的 Transport（区域={domain}）",
+    },
+    "doctor_creds_missing": {
+        "en": "FEISHU_CARD2_APP_ID / FEISHU_CARD2_APP_SECRET not configured",
+        "zh": "未配置 FEISHU_CARD2_APP_ID / FEISHU_CARD2_APP_SECRET",
+    },
+    "doctor_creds_missing_hint": {
+        "en": "Run `hermes gateway setup` or set FEISHU_CARD2_APP_ID and FEISHU_CARD2_APP_SECRET.",
+        "zh": "请运行 `hermes gateway setup` 或配置 FEISHU_CARD2_APP_ID 与 FEISHU_CARD2_APP_SECRET。",
+    },
+    "doctor_config_ok": {
+        "en": "Access control and display settings look consistent",
+        "zh": "访问控制与卡片显示配置正常",
+    },
+    "doctor_config_pairing_only": {
+        "en": "No static allowlist or allow_all_users configured (pairing-only mode)",
+        "zh": "未配置静态白名单或 allow_all_users（当前仅限配对模式）",
+    },
+    "doctor_config_pairing_hint": {
+        "en": "Set FEISHU_CARD2_ALLOWED_USERS or FEISHU_CARD2_GROUP_ALLOWED_CHATS if you want static allowlisting.",
+        "zh": "如需静态白名单，请设置 FEISHU_CARD2_ALLOWED_USERS 或 FEISHU_CARD2_GROUP_ALLOWED_CHATS。",
+    },
+    "doctor_budget_ok": {
+        "en": "Card 2.0 limits active (max_bytes={max_bytes}, max_elements={max_elements}, max_tables={max_tables})",
+        "zh": "Card 2.0 预算限制生效中（单卡上限 {max_bytes}B，元素上限 {max_elements}，表格上限 {max_tables}）",
+    },
+    "doctor_live_skipped": {
+        "en": "Live API probes skipped (--offline)",
+        "zh": "已跳过在线接口探测（--offline）",
+    },
+    "doctor_live_no_creds": {
+        "en": "Live API probes skipped (credentials missing)",
+        "zh": "凭证缺失，跳过在线接口探测",
+    },
+    "doctor_token_ok": {
+        "en": "tenant_access_token acquired ({ttl})",
+        "zh": "tenant_access_token 获取成功（{ttl}）",
+    },
+    "doctor_token_empty": {
+        "en": "tenant_access_token endpoint returned an empty token",
+        "zh": "tenant_access_token 接口返回空令牌",
+    },
+    "doctor_token_error": {
+        "en": "Failed to obtain tenant_access_token: {error}",
+        "zh": "获取 tenant_access_token 失败：{error}",
+    },
+    "doctor_token_error_hint": {
+        "en": "Verify App ID, App Secret, domain region (feishu vs lark), and outbound HTTPS access.",
+        "zh": "请核对 App ID、App Secret、区域（feishu / lark）及外网 HTTPS 连通性。",
+    },
+    "doctor_bot_ok": {
+        "en": "Bot reachable: {app_name} ({open_id})",
+        "zh": "机器人连通正常：{app_name}（{open_id}）",
+    },
+    "doctor_api_failed": {
+        "en": "{endpoint} returned error {code}: {msg}",
+        "zh": "{endpoint} 返回错误 {code}：{msg}",
+    },
+    "doctor_api_exception": {
+        "en": "{endpoint} raised exception: {error}",
+        "zh": "{endpoint} 调用异常：{error}",
+    },
+    "doctor_home_chat_ok": {
+        "en": "Home channel readable: {name} ({chat_id}, mode={mode})",
+        "zh": "默认通知群可读取：{name}（{chat_id}，模式={mode}）",
+    },
+    "doctor_hint_99991672": {
+        "en": "Missing Feishu Open Platform scope (99991672). Enable the required scope and publish a new app version.",
+        "zh": "缺少飞书开放平台权限（99991672），请在应用权限管理中开通后发布新版本。",
+    },
+    "doctor_hint_99991672_scopes": {
+        "en": "Missing required scope(s): {scopes}. Enable them in Feishu Open Platform and publish a new app version.",
+        "zh": "缺少必要权限：{scopes}。请在飞书开放平台开通对应权限并发布新版本。",
+    },
+    "doctor_hint_invalid_token": {
+        "en": "App token rejected; double-check App ID / App Secret and ensure the app is enabled.",
+        "zh": "应用令牌无效，请核对 App ID / App Secret 并确认应用已启用。",
+    },
+    "doctor_hint_not_in_chat": {
+        "en": "Bot is not a member of the target chat or lacks access to it; add the bot to the group.",
+        "zh": "机器人不在目标群内或无访问权限，请将机器人加入该群聊。",
+    },
+    "doctor_hint_200860": {
+        "en": "Card JSON payload exceeded Feishu's 30 KB limit (200860).",
+        "zh": "卡片 JSON 体积超过飞书 30 KB 上限（200860）。",
+    },
+    "doctor_hint_300309": {
+        "en": "Card streaming_mode was closed server-side (300309).",
+        "zh": "卡片流式模式已被飞书服务端关闭（300309）。",
     },
     # Approval cards & callbacks
     "approval_card_title": {

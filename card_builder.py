@@ -8,10 +8,10 @@ from datetime import datetime
 from typing import Any, Callable, Optional
 
 from .card_budget import (
-    _open_fence_state_at,
     escape_lark_tag_openers,
     measure_card_envelope_bytes,
     neutralize_invalid_user_tags,
+    open_fence_state_at,
     prepare_card_markdown,
     sanitize_card_schema2,
     validate_element_id,
@@ -165,6 +165,7 @@ def build_stop_button_bar(
 def build_streaming_card(
     *,
     title: Optional[str] = None,
+    subtitle: Optional[str] = None,
     template: str = "blue",
     status_text: Optional[str] = None,
     body_text: str = "",
@@ -215,10 +216,13 @@ def build_streaming_card(
         },
     }
     if title:
-        card["header"] = {
+        header: dict[str, Any] = {
             "title": {"tag": "plain_text", "content": title[:100]},
             "template": template,
         }
+        if subtitle and subtitle.strip():
+            header["subtitle"] = {"tag": "plain_text", "content": subtitle.strip()[:100]}
+        card["header"] = header
     return sanitize_card_schema2(card)
 
 
@@ -461,14 +465,14 @@ def _escape_feishu_tags_and_links(text: str) -> str:
 
 def _close_open_fence(markdown_text: str) -> str:
     """Append a matching closing fence if truncation sliced through a fenced code block."""
-    state = _open_fence_state_at(markdown_text)
+    state = open_fence_state_at(markdown_text)
     if state is None:
         return markdown_text
     marker, _lang = state
     return f"{markdown_text.rstrip()}\n{marker}"
 
 
-def _fit_markdown_element_to_budget(
+def _fit_card_to_budget(
     card: dict[str, Any],
     *,
     element_idx: int,
@@ -496,6 +500,9 @@ def _fit_markdown_element_to_budget(
             high = mid - 1
     target["content"] = render_for_len(best)
     return card
+
+
+_fit_markdown_element_to_budget = _fit_card_to_budget  # backward-compatible alias
 
 
 def build_settings_payload(
@@ -553,11 +560,14 @@ def build_static_card(
     markdown_text: str,
     *,
     title: Optional[str] = None,
+    subtitle: Optional[str] = None,
     template: str = "blue",
     footer_note: Optional[str] = None,
     summary: Optional[str] = None,
     prepare_markdown: bool = True,
     width_mode: str = "fill",
+    action_url: Optional[str] = None,
+    action_label: Optional[str] = None,
 ) -> dict[str, Any]:
     """Build a standalone static Schema 2.0 card dict."""
     content = prepare_card_markdown(markdown_text, escape_tags=True) if prepare_markdown else (markdown_text or " ")
@@ -568,6 +578,39 @@ def build_static_card(
             "content": content or " ",
         }
     ]
+    if action_url and str(action_url).strip().startswith(("https://", "http://")):
+        btn_url = str(action_url).strip()
+        btn_label = str(action_label or "Open Link").strip()[:40] or "Open Link"
+        elements.append(
+            {
+                "tag": "column_set",
+                "element_id": validate_element_id("doc_link_bar"),
+                "flex_mode": "stretch",
+                "horizontal_spacing": "8px",
+                "columns": [
+                    {
+                        "tag": "column",
+                        "width": "weighted",
+                        "weight": 1,
+                        "elements": [
+                            {
+                                "tag": "button",
+                                "element_id": validate_element_id("doc_link_btn"),
+                                "width": "fill",
+                                "type": "primary",
+                                "text": {"tag": "plain_text", "content": btn_label},
+                                "behaviors": [
+                                    {
+                                        "type": "open_url",
+                                        "default_url": btn_url,
+                                    }
+                                ],
+                            }
+                        ],
+                    }
+                ],
+            }
+        )
     if footer_note:
         safe_footer = prepare_card_markdown(
             re.sub(r"<(?=\d)", "≤", footer_note), max_tables=0, allow_mentions=False, escape_tags=True
@@ -595,10 +638,13 @@ def build_static_card(
         },
     }
     if title:
-        card["header"] = {
+        header: dict[str, Any] = {
             "title": {"tag": "plain_text", "content": title[:100]},
             "template": template,
         }
+        if subtitle and subtitle.strip():
+            header["subtitle"] = {"tag": "plain_text", "content": subtitle.strip()[:100]}
+        card["header"] = header
     return sanitize_card_schema2(card)
 
 
@@ -609,6 +655,8 @@ def build_cron_card(
     status: str = "info",
     timestamp: Optional[str] = None,
     lang: Optional[str] = None,
+    doc_url: Optional[str] = None,
+    doc_button_label: Optional[str] = None,
 ) -> dict[str, Any]:
     """Build a Cron / standalone delivery Schema 2.0 card."""
     normalized = str(status or "info").lower()
@@ -627,6 +675,8 @@ def build_cron_card(
         template=template,
         footer_note=t("cron_delivered_at", lang, ts=ts),
         summary=_clean_summary_text(body_markdown) if body_markdown else resolved_title,
+        action_url=doc_url,
+        action_label=doc_button_label or (t("standalone_docx_open_button", lang) if doc_url else None),
     )
 
 
@@ -833,16 +883,14 @@ def build_approval_resolved_card(
         summary=f"{decision_label}: {raw_command[:40]}",
         prepare_markdown=False,
     )
-    if measure_card_envelope_bytes(card) > MAX_CARD_BYTES:
-        _fit_markdown_element_to_budget(
-            card,
-            element_idx=0,
-            max_source_len=len(raw_command),
-            render_for_len=lambda n: _render_resolved_md(
-                f"{raw_command[:n].rstrip()}\n{trunc_notice}" if n < len(raw_command) else raw_command
-            ),
-        )
-    return card
+    return _fit_card_to_budget(
+        card,
+        element_idx=0,
+        max_source_len=len(raw_command),
+        render_for_len=lambda n: _render_resolved_md(
+            f"{raw_command[:n].rstrip()}\n{trunc_notice}" if n < len(raw_command) else raw_command
+        ),
+    )
 
 
 CLARIFY_MULTI_CHECKER_LIMIT = 12
@@ -1117,19 +1165,17 @@ def build_clarify_card(
         "body": {"elements": elements},
     }
     card = sanitize_card_schema2(card)
-    if measure_card_envelope_bytes(card) > MAX_CARD_BYTES:
-        _fit_markdown_element_to_budget(
-            card,
-            element_idx=0,
-            max_source_len=len(raw_question),
-            render_for_len=lambda n: (
-                f"{_escape_untrusted_block(raw_question[:n])}\n\n{trunc_notice}"
-                if n < len(raw_question)
-                else _escape_untrusted_block(raw_question)
-            )
-            or " ",
+    return _fit_card_to_budget(
+        card,
+        element_idx=0,
+        max_source_len=len(raw_question),
+        render_for_len=lambda n: (
+            f"{_escape_untrusted_block(raw_question[:n])}\n\n{trunc_notice}"
+            if n < len(raw_question)
+            else _escape_untrusted_block(raw_question)
         )
-    return card
+        or " ",
+    )
 
 
 def build_clarify_resolved_card(
@@ -1527,17 +1573,15 @@ def build_choice_picker_card(
         "body": {"elements": elements},
     }
     card = sanitize_card_schema2(card)
-    if measure_card_envelope_bytes(card) > MAX_CARD_BYTES:
-        _fit_markdown_element_to_budget(
-            card,
-            element_idx=0,
-            max_source_len=len(resolved_title),
-            render_for_len=lambda n: _render_cp_info(
-                resolved_title[:n].rstrip(),
-                truncated=n < len(resolved_title),
-            ),
-        )
-    return card
+    return _fit_card_to_budget(
+        card,
+        element_idx=0,
+        max_source_len=len(resolved_title),
+        render_for_len=lambda n: _render_cp_info(
+            resolved_title[:n].rstrip(),
+            truncated=n < len(resolved_title),
+        ),
+    )
 
 
 def build_picker_resolved_card(
@@ -1652,18 +1696,16 @@ def build_slash_confirm_card(
         },
     }
     card = sanitize_card_schema2(card)
-    if measure_card_envelope_bytes(card) > MAX_CARD_BYTES:
-        def _render_sc_body(n: int) -> str:
-            safe_part = _close_open_fence(_escape_feishu_tags(raw_message[:n].rstrip()))
-            return (f"{safe_part}\n\n{trunc_notice}" if n < len(raw_message) else safe_part) or " "
+    def _render_sc_body(n: int) -> str:
+        safe_part = _close_open_fence(_escape_feishu_tags(raw_message[:n].rstrip()))
+        return (f"{safe_part}\n\n{trunc_notice}" if n < len(raw_message) else safe_part) or " "
 
-        _fit_markdown_element_to_budget(
-            card,
-            element_idx=0,
-            max_source_len=len(raw_message),
-            render_for_len=_render_sc_body,
-        )
-    return card
+    return _fit_card_to_budget(
+        card,
+        element_idx=0,
+        max_source_len=len(raw_message),
+        render_for_len=_render_sc_body,
+    )
 
 
 def build_slash_confirm_resolved_card(
@@ -1704,8 +1746,8 @@ def build_slash_confirm_resolved_card(
         summary=summary[:60],
         prepare_markdown=False,
     )
-    if clean_result and measure_card_envelope_bytes(card) > MAX_CARD_BYTES:
-        _fit_markdown_element_to_budget(
+    if clean_result:
+        _fit_card_to_budget(
             card,
             element_idx=0,
             max_source_len=len(clean_result),
@@ -1893,22 +1935,20 @@ def build_update_prompt_card(
         },
     }
     card = sanitize_card_schema2(card)
-    if measure_card_envelope_bytes(card) > MAX_CARD_BYTES:
-        def _render_update_md(n: int) -> str:
-            seg = (
-                f"{_close_open_fence(raw_prompt[:n].rstrip())}\n\n{trunc_notice}"
-                if n < len(raw_prompt)
-                else raw_prompt
-            )
-            return f"{prepare_card_markdown(seg, escape_tags=True, allow_mentions=False)}{hint}".strip() or " "
-
-        _fit_markdown_element_to_budget(
-            card,
-            element_idx=0,
-            max_source_len=len(raw_prompt),
-            render_for_len=_render_update_md,
+    def _render_update_md(n: int) -> str:
+        seg = (
+            f"{_close_open_fence(raw_prompt[:n].rstrip())}\n\n{trunc_notice}"
+            if n < len(raw_prompt)
+            else raw_prompt
         )
-    return card
+        return f"{prepare_card_markdown(seg, escape_tags=True, allow_mentions=False)}{hint}".strip() or " "
+
+    return _fit_card_to_budget(
+        card,
+        element_idx=0,
+        max_source_len=len(raw_prompt),
+        render_for_len=_render_update_md,
+    )
 
 
 def build_update_prompt_resolved_card(

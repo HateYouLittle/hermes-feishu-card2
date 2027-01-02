@@ -356,6 +356,37 @@ class CardActionRouter:
         # Card only (no toast): the clicker sees the same settled result, nothing is re-resolved.
         return build_callback_response(card_dict=entry[2])
 
+    def _replay_or_expired_response(
+        self,
+        kind: str,
+        key: Optional[str],
+        chat_id: str,
+        *,
+        expired_card_factory: Callable[[], Optional[dict[str, Any]]],
+        expired_toast: str,
+    ) -> Any:
+        """Replay a previously settled card when known, else build and return an expired-card response."""
+        replay = self._handled_result_response(kind, key, chat_id)
+        if replay is not None:
+            return replay
+        return build_callback_response(
+            card_dict=expired_card_factory(),
+            toast_text=expired_toast,
+            toast_type="warning",
+        )
+
+    def _get_live_ttl_entry(self, store: OrderedDict[str, Any], key: Optional[str]) -> Any:
+        """Fetch an unexpired entry from a TTL-keyed store, evicting it if already expired."""
+        if not key:
+            return None
+        now = time.monotonic()
+        with self._lock:
+            entry = store.get(key)
+            if entry is not None and entry.expires_at <= now:
+                store.pop(key, None)
+                return None
+            return entry
+
     @property
     def _language(self) -> str:
         settings = getattr(self._adapter, "behavior_settings", None)
@@ -1074,20 +1105,14 @@ class CardActionRouter:
                 card_known = bool(picker_id and picker_id in self._pickers)
             return self._refused_response(ctx.clicker_id, ctx.chat_id, card_known=card_known)
 
-        now = time.monotonic()
-        with self._lock:
-            state = self._pickers.get(picker_id) if picker_id else None
-            if state is not None and state.expires_at <= now:
-                self._pickers.pop(picker_id, None)
-                state = None
+        state = self._get_live_ttl_entry(self._pickers, picker_id)
         if state is None:
-            replay = self._handled_result_response("picker", picker_id, ctx.chat_id)
-            if replay is not None:
-                return replay
-            return build_callback_response(
-                card_dict=build_clarify_retired_card(t("picker_expired_notice", lang), lang=lang),
-                toast_text=t("picker_expired_toast", lang),
-                toast_type="warning",
+            return self._replay_or_expired_response(
+                "picker",
+                picker_id,
+                ctx.chat_id,
+                expired_card_factory=lambda: build_clarify_retired_card(t("picker_expired_notice", lang), lang=lang),
+                expired_toast=t("picker_expired_toast", lang),
             )
 
         if state.chat_id and ctx.chat_id != state.chat_id:
@@ -1162,13 +1187,12 @@ class CardActionRouter:
         with self._lock:
             popped_state = self._pickers.pop(picker_id, None)
         if popped_state is None:
-            replay = self._handled_result_response("picker", picker_id, ctx.chat_id)
-            if replay is not None:
-                return replay
-            return build_callback_response(
-                card_dict=build_clarify_retired_card(t("picker_expired_notice", lang), lang=lang),
-                toast_text=t("picker_expired_toast", lang),
-                toast_type="warning",
+            return self._replay_or_expired_response(
+                "picker",
+                picker_id,
+                ctx.chat_id,
+                expired_card_factory=lambda: build_clarify_retired_card(t("picker_expired_notice", lang), lang=lang),
+                expired_toast=t("picker_expired_toast", lang),
             )
 
         message_id = popped_state.message_id or ctx.open_message_id
@@ -1488,20 +1512,14 @@ class CardActionRouter:
                 card_known = bool(prompt_id and prompt_id in self._vault_codes)
             return self._refused_response(ctx.clicker_id, ctx.chat_id, card_known=card_known)
 
-        now = time.monotonic()
-        with self._lock:
-            state = self._vault_codes.get(prompt_id) if prompt_id else None
-            if state is not None and state.expires_at <= now:
-                self._vault_codes.pop(prompt_id, None)
-                state = None
+        state = self._get_live_ttl_entry(self._vault_codes, prompt_id)
         if state is None:
-            replay = self._handled_result_response("vault_code", prompt_id, ctx.chat_id)
-            if replay is not None:
-                return replay
-            return build_callback_response(
-                card_dict=build_vault_code_resolved_card(site="", accepted=False, lang=lang),
-                toast_text=t("vault_code_expired_toast", lang),
-                toast_type="warning",
+            return self._replay_or_expired_response(
+                "vault_code",
+                prompt_id,
+                ctx.chat_id,
+                expired_card_factory=lambda: build_vault_code_resolved_card(site="", accepted=False, lang=lang),
+                expired_toast=t("vault_code_expired_toast", lang),
             )
 
         if state.chat_id and ctx.chat_id != state.chat_id:

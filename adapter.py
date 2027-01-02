@@ -68,7 +68,28 @@ from .config import (
     resolve_behavior_settings,
     resolve_credentials,
 )
-from .i18n import HEARTBEAT_EXTRA_MARKERS, t
+from .i18n import t
+from .inbound_gating import (
+    _BARE_APPROVAL_REPLIES,
+    _BUSY_ACK_BOUNDARY_CHARS,
+    _BUSY_ACK_MAX_FOLD_CHARS,
+    _BUSY_ACK_STATIC_HEADS,
+    _MENTION_PLACEHOLDER_RE,
+    _OU_ID_FULL_RE,
+    _QUOTED_TEXT_MAX_CHARS,
+    _RUNTIME_FOOTER_MAX_LEN,
+    _VALID_REPLY_MSG_RE,
+    _busy_ack_notice_text,
+    _is_busy_ack_notice,
+    _is_valid_message_id,
+    _is_working_heartbeat_text,
+    _looks_like_runtime_footer,
+    _normalize_busy_ack_head,
+    _normalize_rest_mentions,
+    _resolve_inbound_thread_id,
+    _strip_plugin_chip_rows,
+    parse_inbound_post_content,
+)
 from .media import (
     MAX_FEISHU_FILE_BYTES,
     MAX_FEISHU_IMAGE_BYTES,
@@ -97,204 +118,36 @@ from .merge_forward import (
     fetch_merge_forward_expansion,
     resolve_post_body,
 )
+from .split_delivery import (
+    _CARD_REJECTED_KINDS,
+    _LEDGER_MARKER_HEAD,
+    _MAX_ANCHOR_FALLBACKS,
+    _NEVER_SENT_ERRORS,
+    _OUTCOME_UNKNOWN_ERRORS,
+    _PARTIAL_DELIVERY_MAX,
+    _PARTIAL_DELIVERY_TTL_S,
+    _PARTIAL_INLINE_RETRY_DELAYS,
+    _SEND_RESULT_FIELDS,
+    _SEND_UUID_CACHE_MAX,
+    _SEND_UUID_REUSE_WINDOW_S,
+    _OutboundIntent,
+    _OutboundPart,
+    _SplitDelivery,
+    _certainly_undelivered,
+    _classify_feishu_send_error,
+    _make_send_error_result,
+    _make_send_result,
+    _mark_certainty,
+    _name_rate_limit,
+)
 from .transport import FeishuApiResult, FeishuTransport
 from .turn_registry import get_turn_registry
 
 logger = logging.getLogger(__name__)
 
-_VALID_REPLY_MSG_RE = re.compile(r"^om_[a-zA-Z0-9_]+$")
-_OU_ID_FULL_RE = re.compile(r"ou_[A-Za-z0-9]{1,64}")
-_MENTION_PLACEHOLDER_RE = re.compile(r"@_user_\d+\s*")
-_QUOTED_TEXT_MAX_CHARS = 2000
-_SEND_RESULT_FIELDS = {f.name for f in dataclasses.fields(SendResult)} if dataclasses.is_dataclass(SendResult) else set()
-
-
-def _make_send_result(**kwargs: Any) -> SendResult:
-    """Construct ``SendResult`` filtering optional fields unsupported by older Hermes cores."""
-    if _SEND_RESULT_FIELDS:
-        filtered = {k: v for k, v in kwargs.items() if k in _SEND_RESULT_FIELDS}
-    else:
-        filtered = kwargs
-    return SendResult(**filtered)
-
-
-# Transport exceptions after the request body was (possibly) delivered: a blind resend may duplicate.
-_OUTCOME_UNKNOWN_ERRORS = frozenset({"ReadTimeout", "WriteTimeout"})
-# Connection never established: nothing reached Feishu, a resend is safe.
-_NEVER_SENT_ERRORS = frozenset({"ConnectTimeout", "ConnectError", "PoolTimeout"})
-# A retry after an ambiguous/retryable failure (exception, 5xx, 429) within this window reuses its
-# Feishu request ``uuid`` so the server dedupes it. Successful sends and terminal business errors evict
-# the entry immediately, so a legitimately repeated identical message still posts.
-_SEND_UUID_REUSE_WINDOW_S = 180.0
-_SEND_UUID_CACHE_MAX = 512
-# How many other known in-topic messages to try when a reply anchor was recalled.
-_MAX_ANCHOR_FALLBACKS = 3
-# The card itself was refused: a retry is useless, and anything simpler loses its buttons and fields.
-_CARD_REJECTED_KINDS = frozenset({"bad_format", "too_long", "unknown"})
 # How long a message waits for earlier ones of its conversation (attachments still downloading) before it is
 # handed to the host anyway, so a stuck download can never wedge a chat.
 _INBOUND_ORDER_WAIT_S = 60.0
-# Plain-word answers core accepts to a blocking approval (its English and Chinese lists). Only used to let
-# them skip the inbound queue, so a false positive merely delivers a short message early.
-_BARE_APPROVAL_REPLIES = frozenset(
-    "approve|yes|ok|okay|confirm|y|deny|no|reject|cancel|n|always|approve always|always approve|session|"
-    "approve session|session approve|批准|是|好|确认|同意|可以|拒绝|否|不|取消|不行|👍|👎".split("|")
-)
-# How long the unsent tail of a partly delivered split reply is kept for a resume. Core retries inline within
-# seconds and its delivery ledger within minutes; the cap bounds memory held by replies nobody asks for again.
-_PARTIAL_DELIVERY_TTL_S = 3600.0
-_PARTIAL_DELIVERY_MAX = 32
-# Tail-only retries inside send() itself, for callers (cron delivery, notices) with no resume of their own.
-_PARTIAL_INLINE_RETRY_DELAYS = (1.0, 2.0)
-# Leads every "Recovered reply" marker core's delivery ledger prepends when it re-sends a final reply.
-_LEDGER_MARKER_HEAD = "\u267b\ufe0f"
-
-
-@dataclasses.dataclass
-class _OutboundPart:
-    """One not-yet-delivered message of a split reply."""
-
-    content: str
-    plain: str
-    msg_type: str = "interactive"
-    # False for prompts that are useless without their controls: report a rejected card instead.
-    degradable: bool = True
-    # (reply_to, thread_id, reply_in_thread); None derives it from the delivery's own routing.
-    route: Optional[tuple[Optional[str], Optional[str], bool]] = None
-
-
-@dataclasses.dataclass
-class _SplitDelivery:
-    """A reply being delivered part by part; kept after a partial failure so only the tail is re-sent."""
-
-    chat_id: str
-    content: str
-    parts: list[_OutboundPart]
-    reply_to: Optional[str]
-    thread_id: Optional[str]
-    sent_ids: list[str] = dataclasses.field(default_factory=list)
-    # The failed part certainly never arrived, so an immediate re-send cannot duplicate it.
-    certain: bool = False
-    expires_at: float = 0.0
-    notify: bool = False  # final answer: owes the completion notice once every part is out
-
-
-def _certainly_undelivered(code: int = 0, exc: Optional[BaseException] = None, msg: str = "") -> bool:
-    """True only when Feishu cannot have created the message: an explicit refusal, or no connection."""
-    if exc is not None:
-        return bool({cls.__name__ for cls in type(exc).__mro__} & _NEVER_SENT_ERRORS)
-    if code <= 0 or 500 <= code < 600:
-        return False
-    lowered = str(msg or "").lower()
-    if any(tok in lowered for tok in ("timeout", "timed out", "server error", "internal error")):
-        return False
-    return True
-
-
-def _mark_certainty(
-    result: SendResult, *, code: int = 0, exc: Optional[BaseException] = None, msg: str = ""
-) -> SendResult:
-    result.raw_response = {"certain": _certainly_undelivered(code, exc, msg)}
-    return result
-
-
-def _name_rate_limit(error: str, error_kind: Optional[str]) -> str:
-    """Core recognises a rate limit by its wording; Feishu says "frequency limit", which it does not."""
-    if error_kind == "rate_limited" and "rate limit" not in error.lower():
-        return f"rate limit: {error}"
-    return error
-
-
-def _classify_feishu_send_error(
-    code: int = 0,
-    msg: str = "",
-    *,
-    exc: Optional[BaseException] = None,
-) -> tuple[str, bool]:
-    """Map Feishu OpenAPI errors or transport exceptions to ``(error_kind, retryable)``."""
-    lowered = f"{msg or ''} {exc or ''}".lower()
-    if exc is not None:
-        exc_names = {cls.__name__ for cls in type(exc).__mro__}
-        if exc_names & _OUTCOME_UNKNOWN_ERRORS:
-            # The request left the client; Feishu may already have created the message.
-            return "transient", False
-        if exc_names & _NEVER_SENT_ERRORS:
-            return "transient", True
-        if isinstance(exc, (TimeoutError, ConnectionError, OSError)) or any(
-            tok in lowered for tok in ("timeout", "timed out", "connection", "reset", "temporarily", "502", "503", "504")
-        ):
-            return "transient", True
-        if isinstance(exc, ValueError) and any(
-            tok in lowered for tok in ("exceed", "too large", "too long", "limit", "max_bytes")
-        ):
-            return "too_long", False
-        return "unknown", False
-    if code in {99991400, 429} or "rate limit" in lowered or "frequency" in lowered:
-        return "rate_limited", True
-    if code in {200860, 230025} or "too large" in lowered or "too long" in lowered:
-        return "too_long", False
-    if code in {99991672, 230002, 230013, 230027, 403} or any(
-        tok in lowered for tok in ("permission", "forbidden", "not in chat", "no access")
-    ):
-        return "forbidden", False
-    if code == 230001:
-        if any(
-            tok in lowered
-            for tok in (
-                "message_id",
-                "parent",
-                "not found",
-                "recalled",
-                "withdrawn",
-                "deleted",
-                "thread",
-            )
-        ):
-            return "not_found", False
-        return "bad_format", False
-    if code in {230011, 230006, 404} or any(
-        tok in lowered for tok in ("not found", "message_id_invalid", "chat not found")
-    ):
-        return "not_found", False
-    if code in {230099, 11310, 230004, 99992402, 300309, 200570, 100290}:
-        return "bad_format", False
-    # Feishu 6-digit business codes must NOT fall into ">= 500 -> transient": 500-599 are HTTP
-    # statuses; >=100000 without an explicit transient classification is non-retryable.
-    if code == -1 or 500 <= code < 600 or any(tok in lowered for tok in ("timeout", "server error", "internal error")):
-        return "transient", True
-    return "unknown", False
-
-
-def _make_send_error_result(
-    *,
-    code: int = 0,
-    msg: str = "",
-    exc: Optional[BaseException] = None,
-    error: Optional[str] = None,
-    error_kind_override: Optional[str] = None,
-    retryable_override: Optional[bool] = None,
-) -> SendResult:
-    """Build a classified failure ``SendResult`` across all outbound methods."""
-    err_kind, retryable = _classify_feishu_send_error(code, msg, exc=exc)
-    if error_kind_override is not None:
-        err_kind = error_kind_override
-    if retryable_override is not None:
-        retryable = retryable_override
-    if error is None:
-        if exc is not None:
-            exc_name = type(exc).__name__
-            exc_msg = str(exc)
-            # Core's _is_timeout_error checks the error string for "readtimeout"/"writetimeout";
-            # bare httpx.ReadTimeout("") / WriteTimeout("") have an empty message.
-            error = exc_msg if exc_name in exc_msg else (f"{exc_name}: {exc_msg}" if exc_msg else exc_name)
-        else:
-            error = f"Feishu error {code}: {msg}"
-    return _make_send_result(
-        success=False,
-        error=_name_rate_limit(error, err_kind),
-        error_kind=err_kind,
-        retryable=retryable,
-    )
 
 # Processing-status reactions (on by default; opt out via ``processing_reactions: false``). Feishu reactions render
 # as prominent badges, so only the start (Typing) and failure (CrossMark) are marked; the
@@ -318,393 +171,95 @@ def _resolve_platform_enum() -> Platform:
     return getattr(Platform, "FEISHU", Platform.LOCAL)
 
 
-def _strip_plugin_chip_rows(text: str) -> str:
-    """Remove inline tool-chip tags (never valid in a simplified/no-tag card) from fallback text."""
-    return re.sub(r"[^\S\n]*(?:<text_tag[^>]*>[^<\n]*</text_tag>[^\n]*)+\n?", "", text or "")
+def _classify_outbound_intents(
+    content: str,
+    meta: dict[str, Any],
+    *,
+    footer: str,
+    footer_capture_unflagged: bool,
+    has_active_session: bool,
+    has_active_terminal_session: bool,
+) -> tuple[list[_OutboundIntent], Optional[str]]:
+    """Return priority-ordered outbound dispatch intents and any parsed busy-ack text.
 
-
-def _resolve_inbound_thread_id(message: Any, *, is_group: bool) -> Optional[str]:
-    """Distinguish true Feishu topic/thread replies from plain quote-replies.
-
-    Real Feishu ``EventMessage`` payloads include ``thread_id`` (``omt_...``) ONLY when
-    the message belongs to an actual thread/topic. Plain quote-replies in DMs or normal
-    groups set ``parent_id`` (and often ``root_id == parent_id``) with an empty
-    ``thread_id`` — treating those as threads splits the user's conversation into a new
-    session and forces ``reply_in_thread=True`` on outbound replies.
+    Contract (AGENTS.md Rule 5): ``BUSY_ACK_FOLD`` MUST always precede ``ADOPT_FINAL_SEND``
+    so mid-turn gateway busy-acks fold into the live card rather than finalizing it.
     """
-    native_thread_id = str(getattr(message, "thread_id", "") or "").strip() or None
-    root_id = str(getattr(message, "root_id", "") or "").strip() or None
-    parent_id = str(getattr(message, "parent_id", "") or "").strip() or None
-    has_thread_attr = hasattr(message, "thread_id")
+    if meta.get("_runtime_footer"):
+        return [_OutboundIntent.RUNTIME_FOOTER], None
 
-    if native_thread_id:
-        # Only ``om_`` ids leave this adapter: a topic's first post has no root, so it names the topic itself.
-        message_id = str(getattr(message, "message_id", "") or "").strip()
-        return next((i for i in (root_id, message_id) if i and i.startswith("om_")), None)
-    if has_thread_attr:
-        return None
-    if not is_group and parent_id:
-        return None
-    if root_id and (not parent_id or root_id != parent_id):
-        return root_id
-    return None
+    explicit_card = meta.get("card_json")
+    has_explicit_card = isinstance(explicit_card, str)
+    is_interim = bool(meta.get("_interim_send"))
+    intents: list[_OutboundIntent] = []
 
+    if (
+        footer_capture_unflagged
+        and not is_interim
+        and not meta.get("_skip_footer_capture")
+        and not meta.get("title")
+        and not meta.get("template")
+        and not has_explicit_card
+        and _looks_like_runtime_footer(content)
+    ):
+        intents.append(_OutboundIntent.UNFLAGGED_FOOTER)
 
-def _normalize_rest_mentions(raw_mentions: Any) -> list[Any]:
-    """Convert REST ``im/v1/messages`` mention dicts into objects compatible with ``_extract_inbound_text``."""
-    out: list[Any] = []
-    for item in raw_mentions or ():
-        if isinstance(item, dict):
-            raw_id = item.get("id")
-            open_id = str(raw_id.get("open_id") or "") if isinstance(raw_id, dict) else str(raw_id or "")
-            out.append(
-                type(
-                    "_RestMention",
-                    (),
-                    {
-                        "key": str(item.get("key") or ""),
-                        "name": str(item.get("name") or ""),
-                        "id": type("_RestMentionId", (), {"open_id": open_id})(),
-                    },
-                )()
-            )
-        else:
-            out.append(item)
-    return out
+    if is_interim and not has_explicit_card and _is_working_heartbeat_text(content or ""):
+        intents.append(_OutboundIntent.HEARTBEAT_NOTICE)
 
+    folded_ack = None if is_interim else _busy_ack_notice_text(content or "")
+    if (
+        not has_explicit_card
+        and not meta.get("title")
+        and not meta.get("template")
+        and not meta.get("notify")
+        and not footer
+        and folded_ack is not None
+    ):
+        intents.append(_OutboundIntent.BUSY_ACK_FOLD)
 
-def _is_valid_message_id(message_id: Optional[str]) -> bool:
-    return bool(message_id and _VALID_REPLY_MSG_RE.match(message_id.strip()))
-
-
-def _is_working_heartbeat_text(content: str) -> bool:
-    """Detect Hermes Gateway periodic ``⏳ Working`` liveness heartbeats (excluding system advisories)."""
-    stripped = (content or "").strip()
-    if not stripped or "\n" in stripped or len(stripped) > 200:
-        return False
-    if not stripped.startswith("⏳"):
-        return False
-    lowered = stripped.lower()
-    if any(
-        phrase in lowered
-        for phrase in (
-            "saved and will be answered",
-            "too many messages",
-            "hermes is restarting",
-            "another hermes process",
-            "compression",
-            "temporarily unavailable",
-            "automatic recovery",
-            "retrying in",
+    if (
+        not has_explicit_card
+        # Command replies ("⛔ /stop is admin-only…") are notify sends the user must see.
+        and not meta.get("notify")
+        and has_active_session
+        and _is_progress_overlay_block(
+            content or "",
+            allow_bare_code_blocks=has_active_terminal_session,
         )
     ):
-        return False
-    return any(marker in lowered for marker in ("—", "——", "iteration", " min", *HEARTBEAT_EXTRA_MARKERS))
+        intents.append(_OutboundIntent.PROGRESS_OVERLAY)
 
+    if (
+        is_interim
+        and not meta.get("expect_edits")
+        and not meta.get("is_approval_prompt")
+        and not meta.get("non_conversational")
+        and not meta.get("_skip_adopt")
+        and not has_explicit_card
+        and not meta.get("notify")
+        and not meta.get("title")
+        and not meta.get("template")
+        and (content or "").strip()
+    ):
+        intents.append(_OutboundIntent.INTERIM_BODY)
 
-# Built-in Hermes locale head strings for the 17 bundled locales (en, zh, zh-hant,
-# ja, ko, de, es, fr, it, pt, ru, tr, uk, af, ar, ga, hu). Kept static so matching
-# never imports yaml or private Hermes core modules (catalog rule 9).
-_BUSY_ACK_STATIC_HEADS = (
-    # en
-    "↪ Redirected current run",
-    "⏩ Steered into current run and its active subagent(s)",
-    "⏩ Steered into current run",
-    "⏳ Subagent working",
-    "⏳ Compressing context",
-    "⏳ Queued for the next turn",
-    "⚡ Interrupting current task",
-    # zh
-    "↪ 已重定向当前运行",
-    "⏩ 已引导至当前运行及其活跃的子代理",
-    "⏩ 已引导至当前运行",
-    "⏳ 子代理正在工作",
-    "⏳ 正在压缩上下文",
-    "⏳ 已排队至下一回合",
-    "⚡ 正在中断当前任务",
-    # zh-hant
-    "↪ 已重新導向目前的執行",
-    "⏩ 已引導至目前的執行及其進行中的子代理",
-    "⏩ 已引導至目前的執行",
-    "⏳ 子代理工作中",
-    "⏳ 正在壓縮上下文",
-    "⏳ 已排入下一輪佇列",
-    "⚡ 正在中斷目前任務",
-    # ja
-    "↪ 現在の実行をリダイレクトしました",
-    "⏩ 現在の実行とそのアクティブなサブエージェントにステアしました",
-    "⏩ 現在の実行にステアしました",
-    "⏳ サブエージェントが作業中",
-    "⏳ コンテキストを圧縮中",
-    "⏳ 次のターンにキューしました",
-    "⚡ 現在のタスクを中断中",
-    # ko
-    "↪ 현재 실행 방향을 바꿨어요",
-    "⏩ 현재 실행과 활성 서브에이전트에 조정 메시지를 전달했어요",
-    "⏩ 현재 실행에 조정 메시지를 전달했어요",
-    "⏳ 서브에이전트 작업 중",
-    "⏳ 컨텍스트 압축 중",
-    "⏳ 다음 턴 대기열에 추가됨",
-    "⚡ 현재 작업 중단 중",
-    # de
-    "↪ Aktuellen Lauf umgelenkt",
-    "⏩ In den aktuellen Lauf und seine aktiven Subagenten gelenkt",
-    "⏩ In den aktuellen Lauf gelenkt",
-    "⏳ Subagent arbeitet",
-    "⏳ Kontext wird komprimiert",
-    "⏳ Für den nächsten Zug eingereiht",
-    "⚡ Aktuelle Aufgabe wird unterbrochen",
-    # es
-    "↪ Ejecución actual redirigida",
-    "⏩ Redirigido a la ejecución actual y a sus subagentes activos",
-    "⏩ Redirigido a la ejecución actual",
-    "⏳ Subagente trabajando",
-    "⏳ Comprimiendo el contexto",
-    "⏳ En cola para el siguiente turno",
-    "⚡ Interrumpiendo la tarea actual",
-    # fr
-    "↪ Exécution en cours redirigée",
-    "⏩ Orienté vers l'exécution en cours et ses sous-agents actifs",
-    "⏩ Orienté vers l'exécution en cours",
-    "⏳ Sous-agent au travail",
-    "⏳ Compression du contexte",
-    "⏳ Mis en file pour le prochain tour",
-    "⚡ Interruption de la tâche en cours",
-    # it
-    "↪ Esecuzione corrente reindirizzata",
-    "⏩ Indirizzato nell'esecuzione corrente e nei suoi subagenti attivi",
-    "⏩ Indirizzato nell'esecuzione corrente",
-    "⏳ Subagente al lavoro",
-    "⏳ Compressione del contesto",
-    "⏳ In coda per il prossimo turno",
-    "⚡ Interruzione dell'attività corrente",
-    # pt
-    "↪ Execução atual redirecionada",
-    "⏩ Redirecionado para a execução atual e seus subagentes ativos",
-    "⏩ Redirecionado para a execução atual",
-    "⏳ Subagente trabalhando",
-    "⏳ Comprimindo contexto",
-    "⏳ Na fila para o próximo turno",
-    "⚡ Interrompendo a tarefa atual",
-    # ru
-    "↪ Текущий запуск перенаправлен",
-    "⏩ Корректировка передана в текущий запуск и его активные подагенты",
-    "⏩ Корректировка передана в текущий запуск",
-    "⏳ Подагент работает",
-    "⏳ Сжимаю контекст",
-    "⏳ В очереди на следующий ход",
-    "⚡ Прерываю текущую задачу",
-    # tr
-    "↪ Mevcut çalışma yeniden yönlendirildi",
-    "⏩ Mevcut çalışmaya ve aktif alt ajan(lar)ına yönlendirildi",
-    "⏩ Mevcut çalışmaya yönlendirildi",
-    "⏳ Alt ajan çalışıyor",
-    "⏳ Bağlam sıkıştırılıyor",
-    "⏳ Sonraki tur için sıraya alındı",
-    "⚡ Mevcut görev kesiliyor",
-    # uk
-    "↪ Поточний запуск перенаправлено",
-    "⏩ Скеровано в поточний запуск і його активних субагентів",
-    "⏩ Скеровано в поточний запуск",
-    "⏳ Субагент працює",
-    "⏳ Стискаю контекст",
-    "⏳ У черзі на наступний хід",
-    "⚡ Перериваю поточне завдання",
-    # af
-    "↪ Huidige lopie herlei",
-    "⏩ In die huidige lopie en sy aktiewe subagent(e) ingestuur",
-    "⏩ In die huidige lopie ingestuur",
-    "⏳ Subagent werk",
-    "⏳ Konteks word saamgepers",
-    "⏳ In die tou vir die volgende beurt",
-    "⚡ Huidige taak word onderbreek",
-    # ar
-    "↪ أُعيد توجيه التشغيل الحالي",
-    "⏩ تم التوجيه إلى التشغيل الحالي ووكلائه الفرعيين النشطين",
-    "⏩ تم التوجيه إلى التشغيل الحالي",
-    "⏳ الوكيل الفرعي يعمل",
-    "⏳ جارٍ ضغط السياق",
-    "⏳ في قائمة الانتظار للدور التالي",
-    "⚡ جارٍ مقاطعة المهمة الحالية",
-    # ga
-    "↪ Rith reatha atreoraithe",
-    "⏩ Stiúrtha isteach sa rith reatha agus a fho-ghníomhaire(í) gníomhach(a)",
-    "⏩ Stiúrtha isteach sa rith reatha",
-    "⏳ Fo-ghníomhaire ag obair",
-    "⏳ Ag dlúthú an chomhthéacs",
-    "⏳ I scuaine don chéad seal eile",
-    "⚡ Ag cur isteach ar an tasc reatha",
-    # hu
-    "↪ A futó feladat átirányítva",
-    "⏩ Beirányítva a futó feladatba és az aktív alügynök(ök)be",
-    "⏩ Beirányítva a futó feladatba",
-    "⏳ Az alügynök dolgozik",
-    "⏳ Kontextus tömörítése",
-    "⏳ Sorba állítva a következő körre",
-    "⚡ A jelenlegi feladat megszakítása",
-)
+    if (
+        not has_explicit_card
+        and not is_interim
+        and not meta.get("_skip_adopt")
+        and not meta.get("title")
+        and not meta.get("template")
+        and (content or "").strip()
+    ):
+        intents.append(_OutboundIntent.ADOPT_FINAL_SEND)
 
-_BUSY_ACK_BOUNDARY_CHARS = frozenset({".", "。", " ", "（", "(", "—", "-"})
+    if has_explicit_card:
+        intents.append(_OutboundIntent.EXPLICIT_CARD)
+    else:
+        intents.append(_OutboundIntent.SPLIT_STATIC_CARD)
 
-
-def _normalize_busy_ack_head(text: str) -> str:
-    """Drop an optional emoji variation selector right after the leading symbol."""
-    if len(text) >= 2 and text[1] == "\ufe0f":
-        return text[0] + text[2:]
-    return text
-
-
-def _is_busy_ack_notice(content: str) -> bool:
-    """Detect Hermes Gateway mid-turn busy-ack replies (redirect/steer/queue/subagent/...)."""
-    stripped = (content or "").strip()
-    if not stripped or "\n" in stripped or len(stripped) > 260:
-        return False
-    normalized = _normalize_busy_ack_head(stripped)
-    if normalized[0] not in {"↪", "⏩", "⏳", "⚡"}:
-        return False
-    for head in _BUSY_ACK_STATIC_HEADS:
-        if not normalized.startswith(head):
-            continue
-        if len(normalized) == len(head) or normalized[len(head)] in _BUSY_ACK_BOUNDARY_CHARS:
-            return True
-    return False
-
-
-_BUSY_ACK_MAX_FOLD_CHARS = 600
-
-
-def _busy_ack_notice_text(content: str) -> Optional[str]:
-    """Return normalized busy-ack text to fold into the active card, or ``None``.
-
-    Accepts single-line gateway busy-ack replies (existing grammar) and the one-time
-    ``ack\\n\\n💡 First-time tip — ...`` onboarding suffix: EXACTLY one trailing block starting
-    with ``"💡 "`` on a single line (CRLF normalized first). Any other trailing block, extra
-    tip blocks, multi-line tips or ``"💡x"`` without a space are rejected (fail-safe: sent
-    normally, never silently swallowed). Callers must exclude model interim commentary
-    (``_interim_send``), which can coincidentally begin with ``⏳ Compressing context``.
-    """
-    stripped = (content or "").replace("\r\n", "\n").strip()
-    if not stripped or len(stripped) > _BUSY_ACK_MAX_FOLD_CHARS:
-        return None
-    if _is_busy_ack_notice(stripped):
-        return stripped
-    blocks = [b.strip() for b in stripped.split("\n\n") if b.strip()]
-    if len(blocks) != 2 or not _is_busy_ack_notice(blocks[0]):
-        return None
-    tip = blocks[1]
-    if tip.startswith("💡 ") and "\n" not in tip:
-        return f"{blocks[0]}\n\n{tip}"
-    return None
-
-
-# Hermes runtime footer line grammar (``format_runtime_footer``): segments joined by
-# ``" · "`` on a single line. Used only for the *unflagged* footer capture heuristic —
-# pre-flag Hermes cores (<= v1.0.6) send the footer as a plain trailing message.
-_RUNTIME_FOOTER_MAX_LEN = 120
-_MODEL_TOKEN = r"(?=[A-Za-z0-9_.:+/-]*[A-Za-z])[A-Za-z0-9][A-Za-z0-9_.:+/-]*"
-_RUNTIME_FOOTER_MODEL_RE = re.compile(_MODEL_TOKEN)
-_RUNTIME_FOOTER_SERVED_RE = re.compile(rf"{_MODEL_TOKEN} → {_MODEL_TOKEN}")
-_RUNTIME_FOOTER_TAIL_RES = (
-    re.compile(r"\d{1,3}%"),  # context_pct
-    re.compile(r"(?:[<≤]1s|\d+s|\d+m\d{2}s)"),  # latency
-    _RUNTIME_FOOTER_SERVED_RE,  # served_model (X → Y)
-    re.compile(r"[~/][^\s·]+"),  # cwd (~/... or /...)
-    re.compile(r"↑[\d.]+[kKmM]? ↓[\d.]+[kKmM]?(?: 💭[\d.]+[kKmM]?)?"),  # tokens
-    re.compile(r"\$[\d.]+"),  # cost
-    re.compile(r"\d+ (?:calls|次调用)"),  # api_calls
-)
-
-
-def _looks_like_runtime_footer(text: Any) -> bool:
-    """Conservatively decide whether a bare send matches the Hermes runtime footer line.
-
-    Requires a single line of 2-6 `` · ``-joined segments: a model short name (or an
-    ``X → Y`` served-model pair) first, then only recognized footer segments (context
-    %, latency, served-model, cwd, tokens, cost, api calls). Anything else — prose,
-    one-word lines, long or multi-line text — must fall through to the normal send path.
-    """
-    line = str(text or "").strip()
-    if not line or "\n" in line or len(line) > _RUNTIME_FOOTER_MAX_LEN:
-        return False
-    segments = line.split(" · ")
-    if not 2 <= len(segments) <= 6:
-        return False
-    head_ok = _RUNTIME_FOOTER_MODEL_RE.fullmatch(segments[0]) or _RUNTIME_FOOTER_SERVED_RE.fullmatch(segments[0])
-    if not head_ok:
-        return False
-    return all(any(rx.fullmatch(seg) for rx in _RUNTIME_FOOTER_TAIL_RES) for seg in segments[1:])
-
-
-def parse_inbound_post_content(
-    raw_content: str,
-    mention_keys: Optional[dict[str, str]] = None,
-    *,
-    lang: Optional[str] = None,
-) -> tuple[str, list[str]]:
-    """Extract clean readable text and image keys from a Feishu rich-text (`post`) payload."""
-    try:
-        payload = json.loads(raw_content) if isinstance(raw_content, str) else raw_content
-    except (TypeError, ValueError, RecursionError):
-        return "", []
-    if not isinstance(payload, dict):
-        return "", []
-    # Feishu post payloads can be wrapped under locale key (`zh_cn`/`en_us`) or directly have `content`/`content_v2`.
-    body = resolve_post_body(payload, lang=lang)
-
-    lines: list[str] = []
-    image_keys: list[str] = []
-    title = str(body.get("title") or "").strip()
-    if title:
-        lines.append(f"**{title}**")
-
-    rows = body.get("content")
-    if not isinstance(rows, list) or not rows:
-        rows = body.get("content_v2")
-    if isinstance(rows, list):
-        for row in rows:
-            if not isinstance(row, list):
-                continue
-            row_parts: list[str] = []
-            for elem in row:
-                if not isinstance(elem, dict):
-                    continue
-                tag = str(elem.get("tag") or "").lower()
-                if tag in {"text", "md"}:
-                    text = str(elem.get("text") or "")
-                    row_parts.append(text)
-                elif tag == "a":
-                    label = str(elem.get("text") or "").strip()
-                    href = str(elem.get("href") or "").strip()
-                    row_parts.append(f"[{label}]({href})" if href and label else (href or label))
-                elif tag == "at":
-                    user_id = str(elem.get("user_id") or "").strip()
-                    user_name = str(elem.get("user_name") or "").strip()
-                    if mention_keys and user_id in mention_keys:
-                        row_parts.append("")
-                    elif user_name:
-                        row_parts.append(f"@{user_name}")
-                    elif user_id.lower() == "all":
-                        row_parts.append("@all")
-                    elif user_id.startswith("@_user_"):
-                        row_parts.append(user_id)
-                elif tag == "code_block":
-                    lang = str(elem.get("language") or "").strip()
-                    code = str(elem.get("text") or elem.get("content") or "")
-                    row_parts.append(f"\n```{lang}\n{code}\n```\n")
-                elif tag == "emotion":
-                    emoji = str(elem.get("emoji_type") or "").strip()
-                    if emoji:
-                        row_parts.append(f":{emoji}:")
-                elif tag == "hr":
-                    row_parts.append("---")
-                elif tag == "img":
-                    img_key = str(elem.get("image_key") or "").strip()
-                    if img_key:
-                        image_keys.append(img_key)
-            line = "".join(row_parts).strip()
-            if line:
-                lines.append(line)
-    return "\n".join(lines).strip(), image_keys
+    return intents, folded_ack
 
 
 class FeishuCard2Adapter(BasePlatformAdapter):
@@ -1595,137 +1150,107 @@ class FeishuCard2Adapter(BasePlatformAdapter):
             if text.endswith(tail):
                 content = text[: -len(tail)]
 
-        # Streamed replies: the gateway delivers the footer AFTER the stream as a
-        # footer-only send flagged via metadata. Current Hermes versions do not set the
-        # flag yet — without it the footer keeps flowing through the normal text paths.
-        if meta.get("_runtime_footer"):
-            footer_text = (footer or str(content or "")).strip()
-            if not footer_text:
-                return SendResult(success=True, message_id="")
-            if await self._stream_manager.set_footer_note(chat_id, footer_text, thread_id=thread_id):
-                return SendResult(success=True, message_id="")
-            card = build_static_card(
-                " ",
-                footer_note=footer_text,
-                summary=footer_text[:60],
-                prepare_markdown=False,
-                width_mode=getattr(self.behavior_settings, "card_width_mode", "fill"),
-            )
-            part = _OutboundPart(json.dumps(card, ensure_ascii=False), footer_text)
-            return await self._deliver_parts(
-                _SplitDelivery(chat_id, original_content, [part], reply_to, thread_id)
-            )
-
-        # Pre-flag Hermes cores send the runtime footer as a plain trailing message.
-        # Capture it into the card that was just finalized for this chat instead of
-        # letting it become its own card; on any miss, fall through to a normal send.
-        if (
-            self.behavior_settings.footer_capture_unflagged
-            and not meta.get("_interim_send")
-            and not meta.get("_skip_footer_capture")
-            and not meta.get("title")
-            and not meta.get("template")
-            and not isinstance(meta.get("card_json"), str)
-            and _looks_like_runtime_footer(content)
-        ):
-            captured_id = await self._stream_manager.capture_unflagged_footer(
-                chat_id,
-                str(content).strip(),
-                thread_id=thread_id,
-            )
-            if captured_id is not None:
-                return SendResult(success=True, message_id=captured_id)
-
         explicit_card = meta.get("card_json")
-        if (
-            meta.get("_interim_send")
-            and not isinstance(explicit_card, str)
-            and _is_working_heartbeat_text(content or "")
-        ):
-            virtual_id = await self._stream_manager.update_status_notice(
-                chat_id,
-                (content or "").strip(),
-                thread_id=thread_id,
-            )
-            if virtual_id:
-                return SendResult(success=True, message_id=virtual_id)
-        folded_ack = None if meta.get("_interim_send") else _busy_ack_notice_text(content or "")
-        if (
-            not isinstance(explicit_card, str)
-            and not meta.get("title")
-            and not meta.get("template")
-            and not meta.get("notify")
-            and not footer
-            and folded_ack is not None
-        ):
-            virtual_id = await self._stream_manager.fold_busy_ack_notice(
-                chat_id,
-                folded_ack,
-                thread_id=thread_id,
-            )
-            if virtual_id:
-                return SendResult(success=True, message_id=virtual_id)
-        if (
-            not isinstance(explicit_card, str)
-            # Command replies ("⛔ /stop is admin-only…") are notify sends the user must see.
-            and not meta.get("notify")
-            and self._stream_manager.has_active_session(chat_id, thread_id=thread_id)
-            and _is_progress_overlay_block(
-                content or "",
-                allow_bare_code_blocks=self._stream_manager.has_active_terminal_session(
+        has_active_session = self._stream_manager.has_active_session(chat_id, thread_id=thread_id)
+        has_active_terminal_session = (
+            self._stream_manager.has_active_terminal_session(chat_id, thread_id=thread_id)
+            if has_active_session
+            else False
+        )
+        intents, folded_ack = _classify_outbound_intents(
+            content or "",
+            meta,
+            footer=footer,
+            footer_capture_unflagged=bool(self.behavior_settings.footer_capture_unflagged),
+            has_active_session=has_active_session,
+            has_active_terminal_session=has_active_terminal_session,
+        )
+
+        for intent in intents:
+            if intent is _OutboundIntent.RUNTIME_FOOTER:
+                footer_text = (footer or str(content or "")).strip()
+                if not footer_text:
+                    return SendResult(success=True, message_id="")
+                if await self._stream_manager.set_footer_note(chat_id, footer_text, thread_id=thread_id):
+                    return SendResult(success=True, message_id="")
+                card = build_static_card(
+                    " ",
+                    footer_note=footer_text,
+                    summary=footer_text[:60],
+                    prepare_markdown=False,
+                    width_mode=getattr(self.behavior_settings, "card_width_mode", "fill"),
+                )
+                part = _OutboundPart(json.dumps(card, ensure_ascii=False), footer_text)
+                return await self._deliver_parts(
+                    _SplitDelivery(chat_id, original_content, [part], reply_to, thread_id)
+                )
+
+            if intent is _OutboundIntent.UNFLAGGED_FOOTER:
+                captured_id = await self._stream_manager.capture_unflagged_footer(
                     chat_id,
+                    str(content).strip(),
                     thread_id=thread_id,
-                ),
-            )
-        ):
-            return SendResult(
-                success=True,
-                message_id=f"{VIRTUAL_PROGRESS_MSG_PREFIX}{chat_id}|{thread_id or ''}",
-            )
-        if (
-            meta.get("_interim_send")
-            and not meta.get("expect_edits")
-            and not meta.get("is_approval_prompt")
-            and not meta.get("non_conversational")
-            and not meta.get("_skip_adopt")
-            and not isinstance(explicit_card, str)
-            and not meta.get("notify")
-            and not meta.get("title")
-            and not meta.get("template")
-            and (content or "").strip()
-        ):
-            interim_id = await self._stream_manager.append_interim_body(
-                chat_id,
-                content or "",
-                thread_id=thread_id,
-            )
-            if interim_id:
-                return SendResult(success=True, message_id=interim_id)
-        if (
-            not isinstance(explicit_card, str)
-            and not meta.get("_interim_send")
-            and not meta.get("_skip_adopt")
-            and not meta.get("title")
-            and not meta.get("template")
-            and (content or "").strip()
-        ):
-            adopted_id = await self._stream_manager.adopt_final_send(
-                chat_id,
-                content,
-                thread_id=thread_id,
-                footer_note=footer or None,
-                reply_to=reply_to,
-            )
-            if adopted_id:
+                )
+                if captured_id is not None:
+                    return SendResult(success=True, message_id=captured_id)
+                continue
+
+            if intent is _OutboundIntent.HEARTBEAT_NOTICE:
+                virtual_id = await self._stream_manager.update_status_notice(
+                    chat_id,
+                    (content or "").strip(),
+                    thread_id=thread_id,
+                )
+                if virtual_id:
+                    return SendResult(success=True, message_id=virtual_id)
+                continue
+
+            if intent is _OutboundIntent.BUSY_ACK_FOLD and folded_ack is not None:
+                virtual_id = await self._stream_manager.fold_busy_ack_notice(
+                    chat_id,
+                    folded_ack,
+                    thread_id=thread_id,
+                )
+                if virtual_id:
+                    return SendResult(success=True, message_id=virtual_id)
+                continue
+
+            if intent is _OutboundIntent.PROGRESS_OVERLAY:
                 return SendResult(
                     success=True,
-                    message_id="" if adopted_id == "__adopted__" else adopted_id,
+                    message_id=f"{VIRTUAL_PROGRESS_MSG_PREFIX}{chat_id}|{thread_id or ''}",
                 )
-        if isinstance(explicit_card, str):
-            part = _OutboundPart(explicit_card, content or "", degradable=not meta.get("_card_required"))
-            return await self._deliver_parts(
-                _SplitDelivery(chat_id, original_content, [part], reply_to, thread_id)
-            )
+
+            if intent is _OutboundIntent.INTERIM_BODY:
+                interim_id = await self._stream_manager.append_interim_body(
+                    chat_id,
+                    content or "",
+                    thread_id=thread_id,
+                )
+                if interim_id:
+                    return SendResult(success=True, message_id=interim_id)
+                continue
+
+            if intent is _OutboundIntent.ADOPT_FINAL_SEND:
+                adopted_id = await self._stream_manager.adopt_final_send(
+                    chat_id,
+                    content,
+                    thread_id=thread_id,
+                    footer_note=footer or None,
+                    reply_to=reply_to,
+                )
+                if adopted_id:
+                    return SendResult(
+                        success=True,
+                        message_id="" if adopted_id == "__adopted__" else adopted_id,
+                    )
+                continue
+
+            if intent is _OutboundIntent.EXPLICIT_CARD and isinstance(explicit_card, str):
+                part = _OutboundPart(explicit_card, content or "", degradable=not meta.get("_card_required"))
+                return await self._deliver_parts(
+                    _SplitDelivery(chat_id, original_content, [part], reply_to, thread_id)
+                )
 
         if not reply_to and not meta.get("_interim_send") and not meta.get("_skip_subagent_anchor"):
             anchored = get_turn_registry().pop_subagent_reply_anchor(chat_id, thread_id)

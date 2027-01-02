@@ -324,6 +324,7 @@ class FeishuCard2BehaviorSettings:
     show_stop_button: bool = True
     completion_notify: bool = False
     completion_notify_min_seconds: int = 0
+    docx_overflow_enabled: bool = False
 
 
 def parse_str_map(value: Any) -> dict[str, str]:
@@ -464,6 +465,7 @@ def resolve_behavior_settings(
         completion_notify_min_seconds=parse_int(
             reader("completion_notify_min_seconds", 0), 0, min_value=0, max_value=86400
         ),
+        docx_overflow_enabled=parse_bool(reader("docx_overflow_enabled", False), False),
     )
 
 
