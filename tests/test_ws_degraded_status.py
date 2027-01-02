@@ -171,5 +171,22 @@ class TestWsDegradedStatus(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.adapter.send_path_degraded)
 
 
+    async def test_missing_mark_degraded_on_older_host_does_not_raise(self) -> None:
+        self.adapter._running = True
+        with patch.object(self.adapter, "_mark_degraded", None, create=True):
+            self.adapter._on_ws_connection_change(False)
+        self.assertTrue(self.adapter.send_path_degraded)
+
+    async def test_stale_disconnect_callback_does_not_degrade_fresh_connection(self) -> None:
+        self.assertTrue(await self.adapter.connect())
+        await self._until(self._linked)
+        old_stop = self.adapter.transport._ws_stop_event
+        # Simulate a stale drop queued right as stop_ws sets old_stop before a fresh connect.
+        old_stop.set()
+        self.adapter.transport._ws_client._report_connection(False)
+        await asyncio.sleep(0.05)
+        self.assertFalse(self.adapter.send_path_degraded)
+
+
 if __name__ == "__main__":
     unittest.main()

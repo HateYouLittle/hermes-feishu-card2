@@ -160,5 +160,60 @@ class TestClicksAfterRestart(_IsolatedHome):
                     self.assertEqual(resp.toast.content, unauthorized)
 
 
+    async def test_live_card_in_uncached_group_reports_unauthorized_not_stale(self) -> None:
+        adapter, _tr = _adapter(allow_all_users=True)
+        adapter._main_loop = asyncio.get_running_loop()
+        await adapter.send_vault_code_prompt(
+            "oc_uncached_grp", "x.com", "", user_id="ou_owner", submit=lambda _code: True
+        )
+        prompt_id = next(iter(adapter._action_router._vault_codes))
+        resp = _click(
+            adapter,
+            {"hermes_route": "vault_code", "prompt_id": prompt_id},
+            clicker="ou_guest",
+            chat_id="oc_uncached_grp",
+            form={"vault_code_value": "123456"},
+        )
+        self.assertEqual(resp.toast.content, t("card_action_unauthorized_toast", "en"))
+
+    async def test_vault_code_concurrent_pop_race_does_not_overwrite_settled_card(self) -> None:
+        adapter, _tr = _adapter(allowed_users=["ou_owner"])
+        adapter.remember_chat_type("oc_dm", "dm")
+        await adapter.send_vault_code_prompt(
+            "oc_dm", "x.com", "", user_id="ou_owner", submit=lambda _code: True
+        )
+        prompt_id = next(iter(adapter._action_router._vault_codes))
+        orig_pop = adapter._action_router._vault_codes.pop
+
+        def _simulate_loser_pop(key, default=None):
+            orig_pop(key, default)
+            return None  # simulate Thread 1 already popped and hasn't cached handled result yet
+
+        with patch.object(adapter._action_router._vault_codes, "pop", side_effect=_simulate_loser_pop):
+            resp = _click(
+                adapter,
+                {"hermes_route": "vault_code", "prompt_id": prompt_id},
+                clicker="ou_owner",
+                chat_id="oc_dm",
+                form={"vault_code_value": "123456"},
+            )
+        self.assertIsNone(resp.card, "concurrent double-click must not overwrite the settled card")
+
+    async def test_update_prompt_empty_prompt_id_repeat_keeps_card(self) -> None:
+        adapter, _tr = _adapter(allowed_users=["ou_owner"])
+        adapter.remember_chat_type("oc_dm", "dm")
+        response = self.home / ".update_response"
+        (self.home / ".update_pending.json").write_text(
+            json.dumps({"platform": "feishu_card2", "chat_id": "oc_dm", "chat_type": "dm"}), encoding="utf-8"
+        )
+        value = {"hermes_route": "update_prompt", "prompt_id": "", "answer": "y"}
+        first = _click(adapter, value)
+        self.assertIsNotNone(first.card)
+        response.unlink()
+        again = _click(adapter, value)
+        self.assertIsNone(again.card)
+        self.assertFalse(response.exists())
+
+
 if __name__ == "__main__":
     unittest.main()

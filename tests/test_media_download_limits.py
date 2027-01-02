@@ -48,8 +48,17 @@ def _double_gzip_bomb() -> bytes:
     return gzip.compress(inner.getvalue(), 9)
 
 
+def _single_gzip_bomb() -> bytes:
+    buf = io.BytesIO()
+    with gzip.GzipFile(fileobj=buf, mode="wb", compresslevel=9) as fh:
+        for _ in range(_BOMB_MIB):
+            fh.write(b"\0" * _MIB)
+    return buf.getvalue()
+
+
 class _Handler(BaseHTTPRequestHandler):
     bomb = b""
+    single_bomb = b""
     seen: list[tuple[str, str]] = []
 
     def log_message(self, *_args):
@@ -89,6 +98,20 @@ class _Handler(BaseHTTPRequestHandler):
             body = gzip.compress(_PNG)
             self._head(200, Content_Type="image/png", Content_Encoding="gzip", Content_Length=str(len(body)))
             self.wfile.write(body)
+        elif path == "/single-bomb.png":
+            self._head(
+                200, Content_Type="image/png", Content_Encoding="gzip", Content_Length=str(len(self.single_bomb))
+            )
+            self.wfile.write(self.single_bomb)
+        elif path == "/truncated-gzip.png":
+            body = gzip.compress(_PNG)[:-4]
+            self._head(200, Content_Type="image/png", Content_Encoding="gzip", Content_Length=str(len(body)))
+            self.wfile.write(body)
+        elif path == "/redirect-no-ct":
+            self._head(302, Location="/final-pic.jpg", Content_Length="0")
+        elif path == "/final-pic.jpg":
+            self._head(200, Content_Length=str(len(_PNG)))
+            self.wfile.write(_PNG)
         elif path == "/to-metadata.png":
             self._head(302, Location="/hop2.png", Content_Length="0")
         elif path == "/hop2.png":
@@ -107,6 +130,7 @@ class RemoteDownloadLimitTest(unittest.IsolatedAsyncioTestCase):
     @classmethod
     def setUpClass(cls):
         _Handler.bomb = _double_gzip_bomb()
+        _Handler.single_bomb = _single_gzip_bomb()
         cls.server = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
         cls.server.daemon_threads = True
         threading.Thread(target=cls.server.serve_forever, daemon=True).start()
@@ -154,10 +178,24 @@ class RemoteDownloadLimitTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result, (_PNG, "image/png"))
         self.assertLess(peak, _PEAK_BUDGET)
 
-    async def test_identity_is_requested_and_compressed_reply_refused(self):
-        with self.assertRaisesRegex(ValueError, "Content-Encoding"):
-            await media.download_remote_bytes(self.base + "/gzipped.png", max_bytes=_CAP)
+    async def test_identity_is_requested_and_valid_gzip_is_decompressed_within_cap(self):
+        result = await media.download_remote_bytes(self.base + "/gzipped.png", max_bytes=_CAP)
+        self.assertEqual(result, (_PNG, "image/png"))
         self.assertEqual(_Handler.seen, [("/gzipped.png", "identity")])
+
+    async def test_single_gzip_bomb_is_stopped_within_memory_budget(self):
+        result, peak = await self._download_traced("/single-bomb.png")
+        self.assertIsInstance(result, ValueError)
+        self.assertLess(peak, _PEAK_BUDGET)
+
+    async def test_truncated_gzip_body_is_rejected(self):
+        with self.assertRaisesRegex(ValueError, "Truncated|Invalid"):
+            await media.download_remote_bytes(self.base + "/truncated-gzip.png", max_bytes=_CAP)
+
+    async def test_mime_guess_uses_final_redirect_url(self):
+        data, content_type = await media.download_remote_bytes(self.base + "/redirect-no-ct", max_bytes=_CAP)
+        self.assertEqual(data, _PNG)
+        self.assertEqual(content_type, "image/jpeg")
 
     async def test_every_redirect_hop_passes_the_ssrf_guard(self):
         import utils.url_safety as url_safety

@@ -179,15 +179,22 @@ class _SplitDelivery:
     notify: bool = False  # final answer: owes the completion notice once every part is out
 
 
-def _certainly_undelivered(code: int = 0, exc: Optional[BaseException] = None) -> bool:
+def _certainly_undelivered(code: int = 0, exc: Optional[BaseException] = None, msg: str = "") -> bool:
     """True only when Feishu cannot have created the message: an explicit refusal, or no connection."""
     if exc is not None:
         return bool({cls.__name__ for cls in type(exc).__mro__} & _NEVER_SENT_ERRORS)
-    return not (code == -1 or 500 <= code < 600)
+    if code <= 0 or 500 <= code < 600:
+        return False
+    lowered = str(msg or "").lower()
+    if any(tok in lowered for tok in ("timeout", "timed out", "server error", "internal error")):
+        return False
+    return True
 
 
-def _mark_certainty(result: SendResult, *, code: int = 0, exc: Optional[BaseException] = None) -> SendResult:
-    result.raw_response = {"certain": _certainly_undelivered(code, exc)}
+def _mark_certainty(
+    result: SendResult, *, code: int = 0, exc: Optional[BaseException] = None, msg: str = ""
+) -> SendResult:
+    result.raw_response = {"certain": _certainly_undelivered(code, exc, msg)}
     return result
 
 
@@ -1327,11 +1334,19 @@ class FeishuCard2Adapter(BasePlatformAdapter):
                     on_connection_change=self._on_ws_connection_change,
                 )
             except TypeError:
-                self.transport.start_ws(
-                    self._main_loop,
-                    self._on_ws_message,
-                    self._on_card_action,
-                )
+                try:
+                    self.transport.start_ws(
+                        self._main_loop,
+                        self._on_ws_message,
+                        self._on_card_action,
+                        on_ws_exit=self._on_ws_unexpected_exit,
+                    )
+                except TypeError:
+                    self.transport.start_ws(
+                        self._main_loop,
+                        self._on_ws_message,
+                        self._on_card_action,
+                    )
             wire_handlers = getattr(self, "_wire_plugin_handlers", None)
             if callable(wire_handlers):
                 try:
@@ -1393,10 +1408,14 @@ class FeishuCard2Adapter(BasePlatformAdapter):
         if not self._running:
             return
         if connected:
-            self._mark_connected()
+            mark_connected = getattr(self, "_mark_connected", None)
+            if callable(mark_connected):
+                mark_connected()
         else:
             logger.warning("[feishu_card2] WebSocket connection lost; reconnecting")
-            self._mark_degraded()
+            mark_degraded = getattr(self, "_mark_degraded", None)
+            if callable(mark_degraded):
+                mark_degraded()
 
     async def _on_ws_unexpected_exit(self, exc: Optional[BaseException] = None) -> None:
         """Report unexpected WebSocket thread termination so GatewayRunner can reconnect."""
@@ -1838,7 +1857,7 @@ class FeishuCard2Adapter(BasePlatformAdapter):
             logger.warning("[feishu_card2] Outbound message send error (chat=%s): %s", chat_id, exc)
             return _mark_certainty(_make_send_error_result(exc=exc), exc=exc)
         if not res.ok:
-            return _mark_certainty(_make_send_error_result(code=res.code, msg=res.msg), code=res.code)
+            return _mark_certainty(_make_send_error_result(code=res.code, msg=res.msg), code=res.code, msg=res.msg)
         return SendResult(success=True, message_id=str(res.data.get("message_id") or ""), raw_response=res.data)
 
     def _partial_send_result(self, delivery: _SplitDelivery, failed: SendResult) -> SendResult:
@@ -1887,7 +1906,7 @@ class FeishuCard2Adapter(BasePlatformAdapter):
         for key, delivery in list(store.items()):
             if delivery.chat_id != chat_id or not content.endswith("\n\n" + delivery.content):
                 continue
-            if thread_id and delivery.thread_id and thread_id != delivery.thread_id:
+            if (thread_id or None) != (delivery.thread_id or None):
                 continue
             return store.pop(key)
         return None
@@ -2294,7 +2313,7 @@ class FeishuCard2Adapter(BasePlatformAdapter):
                                     fail_code,
                                     fail_msg,
                                 )
-                                certain = _certainly_undelivered(fail_code, fail_exc)
+                                certain = _certainly_undelivered(fail_code, fail_exc, fail_msg)
                                 error = (
                                     f"partial delivery ({delivered_count}/{len(sub_chunks)}); "
                                     f"remainder failed: code={fail_code} {fail_msg}"
@@ -2333,7 +2352,7 @@ class FeishuCard2Adapter(BasePlatformAdapter):
             logger.warning("[feishu_card2] Outbound message send error (chat=%s): %s", chat_id, exc)
             return _mark_certainty(_make_send_error_result(exc=exc), exc=exc)
         if not res.ok:
-            return _mark_certainty(_make_send_error_result(code=res.code, msg=res.msg), code=res.code)
+            return _mark_certainty(_make_send_error_result(code=res.code, msg=res.msg), code=res.code, msg=res.msg)
         msg_id = str(res.data.get("message_id") or "")
         if msg_id and effective_thread_id:
             self.remember_message_thread(msg_id, effective_thread_id)
@@ -2627,7 +2646,7 @@ class FeishuCard2Adapter(BasePlatformAdapter):
                     else ""
                 )
                 key_parts = str(getattr(pending, "session_key", "") or "").split(":")
-                topic = next((part for part in key_parts if part.startswith("om_")), None)
+                topic = next((part for part in key_parts[4:] if part.startswith("om_")), None)
                 in_topic = topic in (thread_id, root_id) if topic else thread_id is None
                 if requester and requester == sender and in_topic:
                     return True
@@ -2679,14 +2698,18 @@ class FeishuCard2Adapter(BasePlatformAdapter):
         turn = asyncio.get_running_loop().create_future()
         lane.append(turn)
         try:
-            await self._process_ws_message(data, earlier)
+            await self._process_ws_message(data, earlier, lane)
         finally:
-            turn.set_result(None)
-            lane.remove(turn)
-            if not lane:
+            if not turn.done():
+                turn.set_result(None)
+            if turn in lane:
+                lane.remove(turn)
+            if not lane and lanes.get(key) is lane:
                 lanes.pop(key, None)
 
-    async def _process_ws_message(self, data: Any, earlier: list[asyncio.Future]) -> None:
+    async def _process_ws_message(
+        self, data: Any, earlier: list[asyncio.Future], lane: Optional[list[asyncio.Future]] = None
+    ) -> None:
         event_obj = getattr(data, "event", None)
         if event_obj is None:
             return
@@ -2899,6 +2922,10 @@ class FeishuCard2Adapter(BasePlatformAdapter):
         if earlier and not self._bypasses_inbound_order(evt, chat_type=chat_type, sender_open_id=sender_open_id):
             _done, stuck = await asyncio.wait(earlier, timeout=_INBOUND_ORDER_WAIT_S)
             if stuck:
+                if lane is not None:
+                    for fut in stuck:
+                        if fut in lane:
+                            lane.remove(fut)
                 logger.warning(
                     "[feishu_card2] Earlier message still processing after %.0fs; delivering msg=%s out of order",
                     _INBOUND_ORDER_WAIT_S,

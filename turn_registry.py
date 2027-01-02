@@ -131,6 +131,13 @@ class TurnContextRegistry:
             self._by_session_id[str(session_id)] = session
             self._created_at[id(session)] = time.monotonic()
 
+    def bound_session_ids(self, session: Any) -> set[str]:
+        """Return session IDs currently bound to ``session``."""
+        if session is None:
+            return set()
+        with self._lock:
+            return {k for k, v in self._by_session_id.items() if v is session}
+
     def unregister_stream(self, session: Any) -> None:
         """Remove all index references pointing to ``session``."""
         with self._lock:

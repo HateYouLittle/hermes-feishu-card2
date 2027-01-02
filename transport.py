@@ -1134,14 +1134,6 @@ class FeishuTransport:
                 resp.toast = toast
                 return resp
 
-        def _notify_connection_change(connected: bool) -> None:
-            if on_connection_change is None:
-                return
-            try:
-                main_loop.call_soon_threadsafe(on_connection_change, connected)
-            except RuntimeError:  # main loop already closed
-                pass
-
         builder = lark.EventDispatcherHandler.builder("", "").register_p2_im_message_receive_v1(_handle_msg_sync)
         if on_card_action is not None:
             builder = builder.register_p2_card_action_trigger(_handle_card_sync)
@@ -1152,6 +1144,20 @@ class FeishuTransport:
                 return
             stop_event = threading.Event()
             self._ws_stop_event = stop_event
+
+            def _notify_connection_change(connected: bool) -> None:
+                if on_connection_change is None or stop_event.is_set():
+                    return
+
+                def _deliver() -> None:
+                    if not stop_event.is_set():
+                        on_connection_change(connected)
+
+                try:
+                    main_loop.call_soon_threadsafe(_deliver)
+                except RuntimeError:  # main loop already closed
+                    pass
+
             ws_client = _build_isolated_ws_client(
                 lark,
                 app_id=self.app_id,

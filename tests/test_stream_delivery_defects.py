@@ -475,5 +475,57 @@ class PanelWriteFailureCooldownTest(_Base):
         self.assertIn("thinking_panel", transport.cards["c1"]["els"])
 
 
+class ReviewRegressionGuardsTest(_Base):
+    """Regression guards for review-caught stream matching and fence-splicing edge cases."""
+
+    async def test_tool_before_open_code_block_does_not_inject_stray_fence(self):
+        transport = ServerTransport()
+        session = make_session(
+            transport, inline_tool_chips=True, show_thinking=False, footer_stats=False
+        )
+        self.addCleanup(session._cancel_timers)
+        prefix = "Let me check.\n\n"
+        await session.handle_frame(prefix)
+        await session.record_tool_start("terminal", {"command": "ls"})
+        await session.record_tool_end("terminal")
+        await session.handle_frame(prefix + "Here is the code:\n\n```python\nx = 1\n")
+        body = transport.body("c1")
+        self.assertEqual(_fenced_chips(body), [], body)
+        self.assertIn("```python\nx = 1", body)
+        self.assertNotIn("Let me check.\n```", body)
+
+    def test_visible_prefix_does_not_drop_short_final_on_midword_match(self):
+        self.assertEqual(card_stream._visible_prefix_len("Checking step 1", "1"), 0)
+        self.assertEqual(card_stream._visible_prefix_len("Status: not OK", "OK"), 0)
+        self.assertEqual(card_stream._visible_prefix_len("It is overdone", "done"), 0)
+        # Full-card exact prefix at start == 0 still matches short text.
+        self.assertEqual(card_stream._visible_prefix_len("OK", "OK"), 2)
+        # Long mid-line continuation without a newline still deduplicates.
+        long_ans = "Here is the exact final answer that continues."
+        self.assertEqual(
+            card_stream._visible_prefix_len("Checking. " + long_ans[:23], long_ans),
+            23,
+        )
+
+    def test_align_final_with_stream_does_not_blank_or_corrupt_card2_on_short_final(self):
+        # Card 1 ended with "\nDone.", Card 2 streamed later text; final "Done." must not blank Card 2.
+        card1 = "Step 1\nDone."
+        streamed = card1 + "Now running step 2..."
+        self.assertIsNone(card_stream._align_final_with_stream(streamed, "Done.", len(card1)))
+        # Match starting on Card 2 (start >= committed) must not keep Card 2's earlier narration.
+        card2_stream = "Card 1 text." + "Let me retry.\nOK, running step 2..."
+        self.assertIsNone(card_stream._align_final_with_stream(card2_stream, "OK", len("Card 1 text.")))
+
+    async def test_short_final_is_delivered_on_static_fallback(self):
+        adapter, transport = await make_adapter(self, show_thinking=False, footer_stats=False)
+        turn = Turn(adapter)
+        await turn.settle()
+        turn.consumer.on_delta("Checking step 1")
+        await turn.settle(0.3)
+        transport.fail[PUT_CONTENT] = 230099
+        await turn.finish("1")
+        self.assertIn("1", transport.visible()[-1])
+
+
 if __name__ == "__main__":
     unittest.main()

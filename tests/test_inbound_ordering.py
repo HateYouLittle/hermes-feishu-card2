@@ -158,6 +158,17 @@ class InboundOrderingTest(unittest.IsolatedAsyncioTestCase):
         await self._finish(tasks)
         self.assertEqual(self.delivered, ["om_file", "om_text"])
 
+    async def test_timed_out_download_is_evicted_so_later_messages_do_not_stall_again(self):
+        with patch("hermes_feishu_card2.adapter._INBOUND_ORDER_WAIT_S", 0.01, create=True):
+            tasks = await self._start(_ws("om_file", msg_type="file"), _ws("om_msg2", "second"))
+            self.assertEqual(self.delivered, ["om_msg2"])
+            # Now raise the timeout huge: msg3 must deliver immediately because om_file was evicted.
+            with patch("hermes_feishu_card2.adapter._INBOUND_ORDER_WAIT_S", 5.0, create=True):
+                t3 = asyncio.create_task(self.adapter._on_ws_message(_ws("om_msg3", "third")))
+                await asyncio.wait_for(t3, timeout=0.5)
+            self.assertEqual(self.delivered, ["om_msg2", "om_msg3"])
+            await self._finish(tasks)
+
     async def test_lanes_are_dropped_when_idle(self):
         tasks = await self._start(_ws("om_file", msg_type="file"), _ws("om_text", "x"))
         await self._finish(tasks)

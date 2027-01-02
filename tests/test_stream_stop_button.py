@@ -215,6 +215,44 @@ class TestStopOnCardWhoseTurnIsOver(unittest.IsolatedAsyncioTestCase):
         await self._click(adapter)
         adapter.handle_message.assert_awaited_once()
 
+    async def test_drained_turn_in_runner_running_agents_is_not_killed_as_leftover(self) -> None:
+        # Drained / session_authority turns may not be in adapter._active_sessions, but are in runner._running_agents.
+        adapter, sess = await self._card(running=False)
+        adapter.gateway_runner = types.SimpleNamespace(
+            _running_agents={sess._owner_session_key: object()},
+            _profile_name_for_source=lambda *_a, **_k: None,
+        )
+        await self._click(adapter)
+        adapter.handle_message.assert_awaited_once()
+
+    async def test_resumed_turn_matched_by_bound_session_id_is_not_killed_as_leftover(self) -> None:
+        adapter, sess = await self._card(running=False)
+        adapter._stream_manager._registry.bind_session_id("sid_resumed", sess)
+        adapter.gateway_runner = types.SimpleNamespace(
+            _running_agents={"agent:main:feishu_card2:resumed_key": types.SimpleNamespace(session_id="sid_resumed")},
+            _profile_name_for_source=lambda *_a, **_k: None,
+        )
+        await self._click(adapter)
+        adapter.handle_message.assert_awaited_once()
+
+    async def test_empty_active_sessions_without_runner_fails_open(self) -> None:
+        # Replacement delivery adapter with empty _active_sessions and no runner._running_agents must not kill live card.
+        adapter, _sess = await self._card(running=False)
+        adapter._active_sessions.clear()
+        await self._click(adapter)
+        adapter.handle_message.assert_awaited_once()
+
+    async def test_toctou_turn_finishing_before_main_loop_dispatch_does_not_send_stop(self) -> None:
+        adapter, sess = await self._card(running=True)
+        # Click while running -> scheduled on main loop; turn finishes before loop runs _trigger_stop.
+        resp = adapter._action_router.handle_action_sync(_stop_cb(clicker="ou_owner", chat_id="oc_dm"))
+        self.assertEqual(resp.toast.type, "info")
+        adapter._active_sessions.pop(sess._owner_session_key, None)
+        adapter._active_sessions["agent:main:feishu_card2:group:oc_dm:ou_other"] = asyncio.Event()
+        await asyncio.sleep(0.05)
+        adapter.handle_message.assert_not_awaited()
+        self.assertEqual(sess.state, StreamState.CLOSED)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -407,17 +407,19 @@ def _align_final_with_stream(streamed: str, final: str, committed: int) -> Optio
     leaves the already-committed prefix unchanged.
     """
     body = final.strip()
-    if not body:
+    if len(body) < 8:
         return None
     probe = body[:16]
     best: tuple[int, int] = (0, -1)  # (common length, start)
     start = streamed.find(probe)
     while start >= 0:
-        common = len(os.path.commonprefix((streamed[start : start + len(body)], body)))
-        head = streamed[:start].rstrip(" \t")
-        at_line_start = not head or head.endswith("\n")
-        if (at_line_start or common >= _MIN_MIDLINE_MATCH_CHARS) and start + common >= committed:
-            best = max(best, (common, start))
+        if start < committed and start + len(body) > committed:
+            common = len(os.path.commonprefix((streamed[start : start + len(body)], body)))
+            head = streamed[:start].rstrip(" \t")
+            at_line_start = not head or head.endswith("\n")
+            min_common = 8 if at_line_start else _MIN_MIDLINE_MATCH_CHARS
+            if common >= min_common and start + common >= committed:
+                best = max(best, (common, start))
         start = streamed.find(probe, start + 1)
     return streamed[: best[1]] + body if best[1] >= 0 else None
 
@@ -440,17 +442,25 @@ def _visible_prefix_len(shown: str, remaining: str) -> int:
         candidates.append(head.rstrip())
     for text in candidates:
         # Line starts, plus mid-line places where a response was appended without a break.
-        starts = {0} | {m.end() for m in re.finditer("\n", text)}
-        found = text.find(body[:_MIN_MIDLINE_MATCH_CHARS])
-        while found >= 0:
-            starts.add(found)
-            found = text.find(body[:_MIN_MIDLINE_MATCH_CHARS], found + 1)
+        line_starts = {0} | {m.end() for m in re.finditer("\n", text)}
+        starts = set(line_starts)
+        if len(body) >= _MIN_MIDLINE_MATCH_CHARS:
+            probe = body[:_MIN_MIDLINE_MATCH_CHARS]
+            found = text.find(probe)
+            while found >= 0:
+                starts.add(found)
+                found = text.find(probe, found + 1)
         for start in sorted(starts):  # earliest first: the longest overlap wins
             chunk = text[start:].lstrip()
+            if not chunk:
+                continue
             # A short match in the middle of the card is likely coincidence; resend then.
-            if chunk and (start == 0 or len(chunk) >= 8 or chunk == body.rstrip()):
-                if body.startswith(chunk):
-                    return lead + len(chunk)
+            if start in line_starts:
+                ok_len = start == 0 or len(chunk) >= 8 or chunk == body.rstrip()
+            else:
+                ok_len = len(chunk) >= _MIN_MIDLINE_MATCH_CHARS
+            if ok_len and body.startswith(chunk):
+                return lead + len(chunk)
     return 0
 
 
@@ -1505,16 +1515,21 @@ class CardStreamSession:
             # No prose between this bucket and the previous one -> merge into the same chip row.
             pending.extend(buckets[pos])
             cursor = pos
+        closed_fence: Optional[tuple[str, str]] = None
         if pending:
             chips = _format_tool_chips(pending)
             if chips:
                 # Chips deferred to the end of an unclosed code block go after a closing fence.
-                fence = _open_fence_state_at(stream_slice)
+                fence = _open_fence_state_at(stream_slice[:cursor])
                 if fence is not None and segs and segs[-1][0] == "prose":
                     segs[-1] = ("prose", f"{segs[-1][1].rstrip()}\n{fence[0]}")
+                    closed_fence = fence
                 segs.append(("chips", chips))
         if stream_slice[cursor:].strip():
-            segs.append(("prose", stream_slice[cursor:]))
+            tail = stream_slice[cursor:]
+            if closed_fence is not None:
+                tail = f"{closed_fence[0]}{closed_fence[1]}\n{tail.lstrip(chr(10))}"
+            segs.append(("prose", tail))
         return segs
 
     def _format_hidden_tools_line(self, count: int) -> str:
@@ -1533,6 +1548,8 @@ class CardStreamSession:
         self._live_tool_lines = []
         self._live_notice_text = ""
         self._last_sent_compact_status = ""
+        self._panel_retry_at = 0.0
+        self._panel_failure_streak = 0
 
     def _effective_live_tool_slots(self) -> int:
         if self.tool_timeline_max_entries > 0:
@@ -3490,6 +3507,8 @@ class CardStreamSession:
                 else:
                     # Card died with 200850 during rollover write: keep uncommitted text & carry prefix for next card.
                     effective_cut = min(self._last_committed_raw_len, len(raw_seg))
+                    if not raw_seg.startswith(self._last_committed_raw):
+                        effective_cut = _visible_prefix_len(self._last_committed_raw, raw_seg)
                     if effective_cut <= len(self._carry_prefix):
                         effective_cut = 0
                         effective_carry = self._carry_prefix
@@ -3652,6 +3671,7 @@ class CardStreamSession:
             await self._clear_hidden_notice_and_finalize_footer_locked(compute_stats=self.footer_stats)
             self.state = StreamState.CLOSED
             self._cancel_timers()
+            waiting = waiting or self._approval_prompt_open or self._clarify_in_flight
             if waiting:
                 self._completion_notify_deferred = True
             else:
@@ -4695,19 +4715,27 @@ class CardStreamSession:
         )
         for delay_s in _SETTINGS_CLOSE_RETRY_DELAYS_S:
             await asyncio.sleep(delay_s)
+            res: Optional[FeishuApiResult] = None
             if card_id == self.card_id:
-                sequence = self._next_sequence()  # later writes to this card must stay ahead
-            else:
+                async with self._card_lock:
+                    if card_id == self.card_id:
+                        res = await self._cardkit_request(
+                            "PATCH",
+                            "/open-apis/cardkit/v1/cards/:card_id/settings",
+                            paths={"card_id": card_id},
+                            body={"settings": settings, "sequence": self._next_sequence()},
+                            with_sequence=False,
+                        )
+            if res is None:
                 # Rolled over or detached: skip past the writes that followed the failure.
                 last_sequence += 100
-                sequence = last_sequence
-            res = await self._cardkit_request(
-                "PATCH",
-                "/open-apis/cardkit/v1/cards/:card_id/settings",
-                paths={"card_id": card_id},
-                body={"settings": settings, "sequence": sequence},
-                with_sequence=False,
-            )
+                res = await self._cardkit_request(
+                    "PATCH",
+                    "/open-apis/cardkit/v1/cards/:card_id/settings",
+                    paths={"card_id": card_id},
+                    body={"settings": settings, "sequence": last_sequence},
+                    with_sequence=False,
+                )
             if res.ok:
                 return
         logger.warning("[feishu_card2] card=%s may still show as generating: settings retries failed", card_id)
@@ -4927,9 +4955,11 @@ class CardStreamManager:
                 seen_ids.add(id(sess))
                 sessions_to_close.append(sess)
 
+        recent_sessions = [sess for sess, _ in self._recent_final_cards.values()]
         self._sessions.clear()
         self._pending_final_cards.clear()
         self._recent_final_cards.clear()
+        self._deferred_notify.clear()
         if "_turn_sessions" in self.__dict__:
             self._turn_sessions.clear()
 
@@ -4946,6 +4976,16 @@ class CardStreamManager:
             else:
                 sess._interrupted = True
                 sess.state = StreamState.CLOSED
+            bg_tasks = list(getattr(sess, "_bg_tasks", ()))
+            for task in bg_tasks:
+                if not task.done():
+                    task.cancel()
+            if bg_tasks:
+                await asyncio.gather(*bg_tasks, return_exceptions=True)
+
+        for sess in recent_sessions:
+            if id(sess) in seen_ids:
+                continue
             bg_tasks = list(getattr(sess, "_bg_tasks", ()))
             for task in bg_tasks:
                 if not task.done():
@@ -5512,6 +5552,7 @@ class CardStreamManager:
         if session is None or session.state != StreamState.STREAMING or not session.card_id:
             return None
         session._approval_prompt_open = False  # a final send means nothing is waiting
+        session._clarify_in_flight = False
         session.awaiting_approval_resume = False
         session._clear_approval_notice_if_active()
         try:

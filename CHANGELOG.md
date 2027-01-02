@@ -5,7 +5,7 @@ All notable changes to `feishu-card2` (`HateYouLittle/hermes-feishu-card2`) are 
 ## [Unreleased]
 
 ### Fixed & Hardened
-- **Untrusted image URLs could exhaust gateway memory**: remote downloads follow redirects by hand without reading intermediate bodies, ask for `identity` encoding, refuse encoded responses, and share a 60s deadline. An image server that sends gzip anyway is now rejected.
+- **Untrusted image URLs could exhaust gateway memory**: remote downloads follow redirects by hand without reading intermediate bodies, ask for `identity` encoding, bound single-layer `gzip`/`deflate` decompression to the byte cap while refusing stacked/unknown encodings, and share a 60s deadline.
 - **Streamed replies**: long answers after a tool round are no longer shown twice; a failed final write sends only the unseen tail; a failed first card create no longer yields three messages; the thinking panel settles after finalize; the card table limit and code fences hold with `inline_tool_chips`; the completion notice waits for pending approval/clarify prompts; `streaming_mode` close is retried and panel writes back off.
 - **Delivery and routing**: a partly delivered split reply resumes from the unsent part; messages of one conversation reach the host in arrival order; native `omt_` topic ids are never passed on; a rejected prompt card no longer loses its options; the clarify mention exemption is scoped to the asking topic.
 - **Stop button and callbacks**: stops only the clicked card's turn, and a refused `/stop` is visible; repeat clicks keep the settled card; cards from before a restart report "expired".

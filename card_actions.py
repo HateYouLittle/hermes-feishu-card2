@@ -329,15 +329,24 @@ class CardActionRouter:
     def _unauthorized_toast(self) -> str:
         return t("card_action_unauthorized_toast", self._language)
 
-    def _refused_response(self, clicker_id: str, chat_id: str, refused_text: Optional[str] = None) -> Any:
+    def _refused_response(
+        self,
+        clicker_id: str,
+        chat_id: str,
+        refused_text: Optional[str] = None,
+        *,
+        card_known: bool = False,
+    ) -> Any:
         """Response to a click that failed admission; nothing is resolved either way.
 
         After a restart a DM ``oc_*`` chat is not known to be a DM and is checked as a group. If the
-        clicker passes as a DM user, the card is stale rather than forbidden.
+        card is unknown in memory and the clicker passes as a DM user, the card is stale rather than
+        forbidden. Live cards known to this process keep their refusal message.
         """
         cid = str(chat_id or "").strip()
         if (
-            cid.startswith("oc_")
+            not card_known
+            and cid.startswith("oc_")
             and not self._has_cached_chat_type(cid)
             and self._is_actor_admitted(clicker_id, cid, chat_type="dm")
         ):
@@ -516,6 +525,7 @@ class CardActionRouter:
     def register_vault_code(self, state: ActiveVaultCodeState) -> None:
         now = time.monotonic()
         with self._lock:
+            self._handled_results.pop(f"vault_code:{state.prompt_id}", None)
             for pid, entry in list(self._vault_codes.items()):
                 if entry.expires_at <= now:
                     self._vault_codes.pop(pid, None)
@@ -726,7 +736,11 @@ class CardActionRouter:
             if approval_is_list_only(session_key, request_id):
                 return build_callback_response()
             if not admitted:
-                return self._refused_response(ctx.clicker_id, ctx.chat_id, refusal_text(refusal))
+                with self._lock:
+                    card_known = bool(approval_key and approval_key in self._approvals)
+                return self._refused_response(
+                    ctx.clicker_id, ctx.chat_id, refusal_text(refusal), card_known=card_known
+                )
             return build_callback_response(
                 toast_text=refusal_text(refusal),
                 toast_type="warning",
@@ -744,7 +758,9 @@ class CardActionRouter:
             if not admitted:
                 if approval_is_list_only(session_key, request_id):
                     return build_callback_response()
-                return self._refused_response(ctx.clicker_id, ctx.chat_id)
+                with self._lock:
+                    card_known = bool(approval_key and approval_key in self._approvals)
+                return self._refused_response(ctx.clicker_id, ctx.chat_id, card_known=card_known)
             # Replay a settled result only when no live approval was resolved; a live request with
             # a reused ID must never be shadowed by an older cached card.
             replay = self._handled_result_response("approval", request_id, ctx.chat_id)
@@ -797,7 +813,8 @@ class CardActionRouter:
 
         admitted = self._is_actor_admitted(ctx.clicker_id, ctx.chat_id)
         if not admitted:
-            return self._refused_response(ctx.clicker_id, ctx.chat_id)
+            card_known = bool(expected_chat_id or (clarify_id and get_pending(clarify_id) is not None))
+            return self._refused_response(ctx.clicker_id, ctx.chat_id, card_known=card_known)
 
         extra = self._adapter_extra()
         refusal = clarify_refusal(
@@ -979,7 +996,9 @@ class CardActionRouter:
         picker_id = str(ctx.action_value.get("picker_id") or "").strip()
         admitted = self._is_actor_admitted(ctx.clicker_id, ctx.chat_id)
         if not admitted:
-            return self._refused_response(ctx.clicker_id, ctx.chat_id)
+            with self._lock:
+                card_known = bool(picker_id and picker_id in self._pickers)
+            return self._refused_response(ctx.clicker_id, ctx.chat_id, card_known=card_known)
 
         now = time.monotonic()
         with self._lock:
@@ -1242,7 +1261,9 @@ class CardActionRouter:
 
         admitted = self._is_actor_admitted(ctx.clicker_id, ctx.chat_id)
         if not admitted:
-            return self._refused_response(ctx.clicker_id, ctx.chat_id)
+            return self._refused_response(
+                ctx.clicker_id, ctx.chat_id, card_known=bool(state is not None or already_resolved)
+            )
 
         refusal = slash_confirm_refusal(
             session_key,
@@ -1389,7 +1410,9 @@ class CardActionRouter:
         prompt_id = str(ctx.action_value.get("prompt_id") or "").strip()
         admitted = self._is_actor_admitted(ctx.clicker_id, ctx.chat_id)
         if not admitted:
-            return self._refused_response(ctx.clicker_id, ctx.chat_id)
+            with self._lock:
+                card_known = bool(prompt_id and prompt_id in self._vault_codes)
+            return self._refused_response(ctx.clicker_id, ctx.chat_id, card_known=card_known)
 
         now = time.monotonic()
         with self._lock:
@@ -1426,9 +1449,18 @@ class CardActionRouter:
 
         with self._lock:
             popped = self._vault_codes.pop(prompt_id, None)
-        if popped is None or popped.expires_at <= time.monotonic():
+        if popped is None:
+            replay = self._handled_result_response("vault_code", prompt_id, ctx.chat_id)
+            if replay is not None:
+                return replay
+            # Another concurrent click popped the entry and is settling the card: never overwrite it.
             return build_callback_response(
-                card_dict=build_vault_code_resolved_card(site="", accepted=False, lang=lang),
+                toast_text=t("vault_code_expired_toast", lang),
+                toast_type="warning",
+            )
+        if popped.expires_at <= time.monotonic():
+            return build_callback_response(
+                card_dict=build_vault_code_resolved_card(site=popped.site, accepted=False, lang=lang),
                 toast_text=t("vault_code_expired_toast", lang),
                 toast_type="warning",
             )
@@ -1497,7 +1529,7 @@ class CardActionRouter:
             admitted = self._is_actor_admitted(ctx.clicker_id, ctx.chat_id)
 
         if not admitted:
-            return self._refused_response(ctx.clicker_id, ctx.chat_id)
+            return self._refused_response(ctx.clicker_id, ctx.chat_id, card_known=active is not None)
 
         refusal = update_prompt_refusal(ctx.clicker_id, extra=self._adapter_extra())
         if refusal:
@@ -1505,12 +1537,12 @@ class CardActionRouter:
 
         # Answered cards keep their result: no card in the response, and nothing is written again
         # even after the updater consumed the first answer.
+        answered_key = prompt_id or ctx.open_message_id or ctx.chat_id
         with self._lock:
-            answered = prompt_id in self._answered_update_prompts
+            answered = bool(answered_key and answered_key in self._answered_update_prompts)
         if answered:
             return build_callback_response(toast_text=t("update_prompt_stale_toast", lang), toast_type="warning")
 
-        answered_key = ""
         if active is not None:
             if active[0] != prompt_id:
                 return build_callback_response(
@@ -1522,13 +1554,17 @@ class CardActionRouter:
                 return build_callback_response(toast_text=self._unauthorized_toast(), toast_type="warning")
             with self._lock:
                 if self._active_update_prompt != active:
+                    if answered_key and answered_key in self._answered_update_prompts:
+                        return build_callback_response(
+                            toast_text=t("update_prompt_stale_toast", lang),
+                            toast_type="warning",
+                        )
                     return build_callback_response(
                         card_dict=build_clarify_retired_card(t("update_prompt_stale_toast", lang), lang=lang),
                         toast_text=t("update_prompt_stale_toast", lang),
                         toast_type="warning",
                     )
                 self._active_update_prompt = None
-                answered_key = prompt_id
                 self._remember_answered_update_prompt(answered_key)
         elif not recovered_ok:
             return build_callback_response(
@@ -1537,11 +1573,13 @@ class CardActionRouter:
                 toast_type="warning",
             )
         else:
-            answered_key = prompt_id or ctx.open_message_id or ctx.chat_id
             with self._lock:
-                if answered_key in self._answered_update_prompts or (
-                    response_path is not None and response_path.exists()
-                ):
+                if answered_key and answered_key in self._answered_update_prompts:
+                    return build_callback_response(
+                        toast_text=t("update_prompt_stale_toast", lang),
+                        toast_type="warning",
+                    )
+                if response_path is not None and response_path.exists():
                     return build_callback_response(
                         card_dict=build_clarify_retired_card(t("update_prompt_stale_toast", lang), lang=lang),
                         toast_text=t("update_prompt_stale_toast", lang),
@@ -1625,8 +1663,38 @@ class CardActionRouter:
     def _card_turn_is_over(self, session: Any) -> bool:
         """Whether the host has no turn in flight for the session that owns the clicked card."""
         owner_key = str(getattr(session, "_owner_session_key", "") or "")
-        running = getattr(self._adapter, "_active_sessions", None)
-        return bool(owner_key) and isinstance(running, dict) and owner_key not in running
+        if not owner_key:
+            return False
+        active_sessions = getattr(self._adapter, "_active_sessions", None)
+        if isinstance(active_sessions, dict) and owner_key in active_sessions:
+            return False
+
+        runner = getattr(self._adapter, "gateway_runner", None)
+        if runner is None:
+            handler = getattr(self._adapter, "_message_handler", None)
+            runner = getattr(handler, "__self__", None)
+        running_agents = getattr(runner, "_running_agents", None) if runner is not None else None
+        if isinstance(running_agents, dict):
+            if owner_key in running_agents:
+                return False
+            bound_sids: set[str] = set()
+            direct_sid = str(getattr(session, "session_id", "") or "").strip()
+            if direct_sid:
+                bound_sids.add(direct_sid)
+            stream_mgr = getattr(self._adapter, "_stream_manager", None)
+            registry = getattr(stream_mgr, "_registry", None)
+            get_sids = getattr(registry, "bound_session_ids", None)
+            if callable(get_sids):
+                bound_sids.update(get_sids(session))
+            if bound_sids and any(getattr(ag, "session_id", None) in bound_sids for ag in running_agents.values()):
+                return False
+            return True
+
+        # Fallback when no runner exposes ``_running_agents``: only conclude the turn is over when
+        # the adapter has another active session (where a stray /stop would kill someone else's run).
+        # An empty ``_active_sessions`` fails open so drained / replacement-adapter turns are never
+        # falsely killed.
+        return isinstance(active_sessions, dict) and bool(active_sessions) and owner_key not in active_sessions
 
     def _handle_stream_stop(self, ctx: CardCallbackContext) -> Any:
         lang = self._language
@@ -1637,10 +1705,6 @@ class CardActionRouter:
 
         if not ctx.open_message_id:
             return build_callback_response(toast_text=self._unauthorized_toast(), toast_type="warning")
-
-        admitted = self._is_actor_admitted(ctx.clicker_id, chat_id)
-        if not admitted:
-            return self._refused_response(ctx.clicker_id, chat_id)
 
         thread_id = (
             str(ctx.action_value.get("thread_id") or "").strip()
@@ -1661,6 +1725,10 @@ class CardActionRouter:
                 has_active = getattr(stream_mgr, "has_active_session", None)
                 if callable(has_active) and has_active(chat_id, thread_id=thread_id):
                     active_session = True
+
+        admitted = self._is_actor_admitted(ctx.clicker_id, chat_id)
+        if not admitted:
+            return self._refused_response(ctx.clicker_id, chat_id, card_known=active_session is not None)
 
         if active_session is None:
             return build_callback_response(
@@ -1704,12 +1772,11 @@ class CardActionRouter:
             allow_gateway_control=True,
         )
 
-        # A leftover card: dispatching /stop for an idle session would stop other people's runs.
-        if self._card_turn_is_over(active_session):
-
-            async def _close_leftover_card() -> None:
+        async def _close_leftover_card() -> None:
+            try:
                 # A card parked for its final answer is finalized by its own fallback timer.
-                if active_session in stream_mgr._pending_final_cards.values():
+                pending_cards = getattr(stream_mgr, "_pending_final_cards", None) or {}
+                if active_session in pending_cards.values():
                     return
                 await stream_mgr.interrupt_for_chat(
                     chat_id,
@@ -1717,7 +1784,11 @@ class CardActionRouter:
                     reason=t("stream_interrupted", lang),
                     expected_card_message_id=ctx.open_message_id,
                 )
+            except Exception as exc:
+                logger.warning("[feishu_card2] Leftover stop card cleanup failed: %s", exc)
 
+        # A leftover card: dispatching /stop for an idle session would stop other people's runs.
+        if self._card_turn_is_over(active_session):
             self._schedule_on_main_loop(_close_leftover_card)
             return build_callback_response(
                 toast_text=t("stream_stop_already_done_toast", lang),
@@ -1726,6 +1797,10 @@ class CardActionRouter:
 
         async def _trigger_stop() -> None:
             try:
+                # Re-check on the main loop to close the TOCTOU window between WS callback and dispatch.
+                if self._card_turn_is_over(active_session):
+                    await _close_leftover_card()
+                    return
                 handle_fn = getattr(self._adapter, "handle_message", None)
                 if callable(handle_fn):
                     await handle_fn(stop_evt)
