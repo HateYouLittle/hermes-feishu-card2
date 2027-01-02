@@ -33,7 +33,7 @@ from .config import (
     validate_config,
 )
 
-__all__ = ["register"]
+__all__ = ["register", "run_doctor"]
 
 _PLUGIN_CONFIG_GETTER: Optional[Callable[[str, Any], Any]] = None
 _RUNTIME_STATE_MODULE = "_hermes_feishu_card2_runtime_state"
@@ -141,6 +141,14 @@ async def _standalone_sender(*args: Any, **kwargs: Any) -> dict[str, Any]:
 def _interactive_setup(*args: Any, **kwargs: Any) -> Any:
     from .setup_wizard import interactive_setup
     return interactive_setup(*args, **kwargs)
+
+
+async def run_doctor(*args: Any, **kwargs: Any) -> Any:
+    """Run Feishu Card 2.0 diagnostics (lazy-loaded to keep package import lightweight)."""
+    from .doctor import run_feishu_doctor
+
+    kwargs.setdefault("get_plugin_config", get_plugin_config)
+    return await run_feishu_doctor(*args, **kwargs)
 
 
 def _make_hook_handler(hook_name: str) -> Callable[..., Any]:

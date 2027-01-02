@@ -699,6 +699,8 @@ class CardStreamSession:
         self._pending_panel_task: Optional[asyncio.Task[Any]] = None
         self._interrupted: bool = False
         self._part_index: int = 1
+        self._prev_card_message_id: Optional[str] = None
+        self._degraded_reason: str = ""
         self.awaiting_approval_resume: bool = False
         self._approval_notice_active: bool = False
         # Open approval/clarify prompts (hook driven; stream frames never clear them) and whether
@@ -1383,6 +1385,8 @@ class CardStreamSession:
         badge = self._background_badge_text()
         if badge:
             parts.append(badge)
+        if self._degraded_reason:
+            parts.append(self._degraded_reason)
         merged = " · ".join(part for part in parts if part)
         hidden = (self._hidden_panel_notice or "").strip()
         if hidden:
@@ -2452,6 +2456,7 @@ class CardStreamSession:
                 self._panel_inserted = True
         if not res.ok and getattr(res, "code", None) == ERR_BODY_TOO_LARGE and budget_override is None:
             smaller = min(self.panel_max_bytes // 2, 4096)
+            self._degraded_reason = t("stream_degraded_panel_trimmed", self.language)
             logger.warning(
                 "[feishu_card2] Background subagent panel backfill hit 200860; retrying with panel budget=%d",
                 smaller,
@@ -2548,16 +2553,26 @@ class CardStreamSession:
             if deleted:
                 self._stop_bar_present = False
 
-    async def _create_initial_card(self, *, title: Optional[str] = None) -> bool:
+    async def _create_initial_card(
+        self,
+        *,
+        title: Optional[str] = None,
+        subtitle: Optional[str] = None,
+    ) -> bool:
         try:
-            return await self._open_card(title=title)
+            return await self._open_card(title=title, subtitle=subtitle)
         finally:
             # A failed create must not leave the session in CREATING: later frames would then
             # report failure and make core re-send a half answer. IDLE lets them retry.
             if self.state == StreamState.CREATING and not self._interrupted:
                 self.state = StreamState.IDLE
 
-    async def _open_card(self, *, title: Optional[str] = None) -> bool:
+    async def _open_card(
+        self,
+        *,
+        title: Optional[str] = None,
+        subtitle: Optional[str] = None,
+    ) -> bool:
         if self._interrupted:
             self.state = StreamState.CLOSED
             return False
@@ -2570,6 +2585,7 @@ class CardStreamSession:
         self._stop_bar_present = False
         self._footer_note = ""
         self._footer_element_present = False
+        self._degraded_reason = ""
         self._last_sent_body = ""
         self._last_committed_raw_len = 0
         self._last_committed_raw = ""
@@ -2578,6 +2594,7 @@ class CardStreamSession:
         include_stop = bool(self.show_stop_button and self.chat_id)
         card_dict = build_streaming_card(
             title=title,
+            subtitle=subtitle,
             show_stop_button=include_stop,
             chat_id=self.chat_id,
             thread_id=self.thread_id,
@@ -2645,11 +2662,20 @@ class CardStreamSession:
         return True
 
     async def _send_card_reference(self, content: str, *, msg_type: str = "interactive") -> Any:
-        anchor = (
-            self.reply_to.strip()
-            if (self.reply_to and self.reply_to.strip().startswith("om_"))
-            else (self.thread_id.strip() if (self.thread_id and self.thread_id.strip().startswith("om_")) else None)
-        )
+        if (
+            self._part_index > 1
+            and not self.thread_id
+            and self.reply_to
+            and self._prev_card_message_id
+            and self._prev_card_message_id.startswith("om_")
+        ):
+            anchor: Optional[str] = self._prev_card_message_id
+        else:
+            anchor = (
+                self.reply_to.strip()
+                if (self.reply_to and self.reply_to.strip().startswith("om_"))
+                else (self.thread_id.strip() if (self.thread_id and self.thread_id.strip().startswith("om_")) else None)
+            )
         if anchor:
             return await self.transport.reply_message(
                 anchor,
@@ -2993,10 +3019,15 @@ class CardStreamSession:
             # on the continuation card — even when the prefix alone exhausted the budget
             # (consumed_from_full == 0), which would otherwise loop until _MAX_ROLLOVER_DEPTH.
             self._clear_interim_body()
+        if self.card_message_id and self.card_message_id.startswith("om_"):
+            self._prev_card_message_id = self.card_message_id
         self._carry_prefix = effective_carry
         self._part_index += 1
 
-        created = await self._create_initial_card(title=t("stream_cont_title", self.language, part=self._part_index))
+        created = await self._create_initial_card(
+            title=t("stream_cont_title", self.language, part=self._part_index),
+            subtitle=t("stream_cont_nav_hint", self.language, prev_part=self._part_index - 1),
+        )
         if not created:
             if self.state != StreamState.CLOSED:
                 self.state = StreamState.FALLBACK_STATIC
@@ -3210,11 +3241,21 @@ class CardStreamSession:
                 return True
         remaining_raw = remaining_raw or " "
         worst_title = t("stream_cont_title", self.language, part=self._part_index + 99)
+        worst_subtitle = t("stream_cont_nav_hint", self.language, prev_part=self._part_index + 98)
+        degraded_static_note = t("stream_degraded_static", self.language)
+        degraded_simplified_note = t("stream_degraded_simplified", self.language)
+        probe_footer = (
+            degraded_simplified_note
+            if len(degraded_simplified_note.encode("utf-8")) >= len(degraded_static_note.encode("utf-8"))
+            else degraded_static_note
+        )
 
         def _static_probe(md_chunk: str) -> dict[str, Any]:
             return build_static_card(
                 md_chunk,
                 title=worst_title,
+                subtitle=worst_subtitle,
+                footer_note=probe_footer,
                 summary=_short_summary(md_chunk),
                 prepare_markdown=False,
                 width_mode=self.card_width_mode,
@@ -3229,13 +3270,22 @@ class CardStreamSession:
         )
         all_ok = True
         for idx, chunk in enumerate(chunks):
-            title = (
-                t("stream_cont_title", self.language, part=self._part_index + idx)
-                if (self._part_index > 1 or idx > 0)
+            part_num = self._part_index + idx
+            is_cont = self._part_index > 1 or idx > 0
+            title = t("stream_cont_title", self.language, part=part_num) if is_cont else None
+            subtitle = (
+                t("stream_cont_nav_hint", self.language, prev_part=max(1, part_num - 1))
+                if is_cont
                 else None
             )
             card = build_static_card(
-                chunk, title=title, summary=_short_summary(chunk), prepare_markdown=False, width_mode=self.card_width_mode
+                chunk,
+                title=title,
+                subtitle=subtitle,
+                footer_note=degraded_static_note,
+                summary=_short_summary(chunk),
+                prepare_markdown=False,
+                width_mode=self.card_width_mode,
             )
             card_json = json.dumps(card, ensure_ascii=False)
             try:
@@ -3266,6 +3316,8 @@ class CardStreamSession:
                                 sub_card = build_static_card(
                                     sub,
                                     title=title,
+                                    subtitle=subtitle,
+                                    footer_note=degraded_simplified_note,
                                     summary=_short_summary(sub),
                                     prepare_markdown=False,
                                     width_mode=self.card_width_mode,
@@ -3791,6 +3843,7 @@ class CardStreamSession:
                 return
             if getattr(res, "code", None) == ERR_BODY_TOO_LARGE and budget_override is None:
                 smaller = min(self.panel_max_bytes // 2, 4096)
+                self._degraded_reason = t("stream_degraded_panel_trimmed", self.language)
                 logger.warning(
                     "[feishu_card2] CardKit compact finalize hit 200860; retrying with panel budget=%d",
                     smaller,
@@ -3818,6 +3871,7 @@ class CardStreamSession:
 
         if not res.ok and getattr(res, "code", None) == ERR_BODY_TOO_LARGE and budget_override is None:
             smaller = min(self.panel_max_bytes // 2, 4096)
+            self._degraded_reason = t("stream_degraded_panel_trimmed", self.language)
             logger.warning(
                 "[feishu_card2] CardKit panel finalize hit 200860; retrying with panel budget=%d",
                 smaller,

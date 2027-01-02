@@ -497,7 +497,7 @@ class TestManifestConfigParity(unittest.TestCase):
         defaults_obj = resolve_behavior_settings(lambda _k, d=None: d)
 
         self.assertEqual(set(schema.keys()), set(dc_fields.keys()))
-        self.assertEqual(len(schema), 27)
+        self.assertEqual(len(schema), 28)
 
         type_map = {"bool": bool, "int": int, "str": str, "dict": dict}
         for key, spec in schema.items():

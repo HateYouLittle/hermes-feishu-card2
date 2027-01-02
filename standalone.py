@@ -13,7 +13,8 @@ from gateway.platforms._shared import DeliveryOutcome, request_never_left, send_
 
 from .card_budget import measure_cardkit_create_bytes, prepare_card_markdown, split_markdown_for_cards
 from .card_builder import build_cron_card
-from .config import DEFAULT_LANGUAGE, normalize_language, resolve_credentials
+from .config import DEFAULT_LANGUAGE, normalize_language, parse_bool, resolve_credentials
+from .docx_export import create_feishu_docx_from_markdown
 from .i18n import t
 from .media import (
     MAX_FEISHU_FILE_BYTES,
@@ -78,6 +79,18 @@ async def standalone_send(
 
         lang = normalize_language(_pkg_get_config("language", DEFAULT_LANGUAGE))
 
+    if "docx_overflow_enabled" in kwargs:
+        docx_overflow_enabled = parse_bool(kwargs.get("docx_overflow_enabled"), False)
+    elif get_plugin_config is not None:
+        docx_overflow_enabled = parse_bool(get_plugin_config("docx_overflow_enabled", False), False)
+    else:
+        from . import get_plugin_config as _pkg_get_config
+
+        docx_overflow_enabled = parse_bool(_pkg_get_config("docx_overflow_enabled", False), False)
+
+    docx_folder_token = str(kwargs.get("docx_folder_token") or "").strip() or None
+    docx_info: Optional[dict[str, str]] = None
+
     owns_transport = transport is None
     tr = transport or FeishuTransport(creds.app_id, creds.app_secret, creds.domain)
     outcome = DeliveryOutcome()
@@ -117,7 +130,55 @@ async def standalone_send(
                 size_fn=measure_cardkit_create_bytes,
                 render_fn=lambda s: prepare_card_markdown(s, escape_tags=True),
             )
-            for idx, chunk in enumerate(chunks):
+            exported_card_sent = False
+            if docx_overflow_enabled and len(chunks) > 1:
+                docx_info = await create_feishu_docx_from_markdown(
+                    tr,
+                    title=title,
+                    markdown=message,
+                    domain=creds.domain,
+                    folder_token=docx_folder_token,
+                )
+                if docx_info is not None:
+                    excerpt = message.strip()[:1200].rstrip()
+                    if len(message.strip()) > 1200:
+                        excerpt = f"{excerpt}…"
+                    summary_body = (
+                        f"{t('standalone_docx_exported_note', lang)}\n\n"
+                        f"{prepare_card_markdown(excerpt, max_tables=1, escape_tags=True)}"
+                    )
+                    card = build_cron_card(
+                        title,
+                        summary_body,
+                        status=status,
+                        lang=lang,
+                        doc_url=docx_info["url"],
+                        doc_button_label=t("standalone_docx_open_button", lang),
+                    )
+                    card_json = json.dumps(card, ensure_ascii=False)
+                    doc_uuid = str(uuid.uuid4())
+                    try:
+                        res = await _deliver_one("interactive", card_json, req_uuid=doc_uuid)
+                        if not res.ok:
+                            fallback_text = f"{title}\n\n{t('standalone_docx_exported_note', lang)}\n{docx_info['url']}"
+                            res = await _deliver_one(
+                                "text",
+                                json.dumps({"text": fallback_text}, ensure_ascii=False),
+                                req_uuid=doc_uuid,
+                            )
+                        if not res.ok:
+                            return outcome.failure(
+                                send_error(f"Feishu error {res.code}: {res.msg}", nothing_sent=False)
+                            )
+                        outcome.landed(res.data.get("message_id"))
+                        exported_card_sent = True
+                    except Exception as exc:
+                        return outcome.failure(
+                            send_error(exc, nothing_sent=request_never_left(exc)),
+                            never_sent=request_never_left(exc),
+                        )
+
+            for idx, chunk in enumerate([] if exported_card_sent else chunks):
                 chunk_title = (
                     title
                     if idx == 0
@@ -297,12 +358,16 @@ async def standalone_send(
                 )
             outcome.landed(res.data.get("message_id"))
 
-        return {
+        result: dict[str, Any] = {
             "success": True,
             "message_id": outcome.message_ids[-1] if outcome.message_ids else "",
             "chat_id": chat_id,
             **outcome.split_fields(),
         }
+        if docx_info is not None:
+            result["docx_document_id"] = docx_info["document_id"]
+            result["docx_url"] = docx_info["url"]
+        return result
     except Exception as exc:
         never = request_never_left(exc)
         return outcome.failure(send_error(exc, nothing_sent=never), never_sent=never)

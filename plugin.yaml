@@ -195,3 +195,8 @@ config_schema:
     choices: ["fill", "default", "compact"]
     label: "Reply card width mode (fill / default / compact)"
     description: "Card 2.0 width_mode for reply cards: fill stretches to the chat width, default is 600px, compact is 400px"
+  docx_overflow_enabled:
+    type: bool
+    default: false
+    label: "Export overflowing standalone/Cron reports to Feishu Docx"
+    description: "Opt-in: when a standalone/Cron report exceeds one card, export the full Markdown to a Feishu Docx (requires optional docx:document scope) and send a summary card with a link button; falls back to multi-card split on error"

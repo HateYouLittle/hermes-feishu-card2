@@ -4,6 +4,15 @@ All notable changes to `feishu-card2` (`HateYouLittle/hermes-feishu-card2`) are 
 
 ## [Unreleased]
 
+### Added
+- **Self-check diagnostics (`doctor.py` / `run_doctor`)**: Offline and live health diagnostics checking runtime deps, credentials/domain, access-control config sanity, card budget limits, `tenant_access_token`, `bot/v3/info`, and optional home-channel scope probing with actionable `99991672` missing-scope hints (EN/ZH & JSON).
+- **Rollover continuation navigation & explicit degraded footers**: Continuation cards (`part >= 2`) display a subtle `header.subtitle` navigation hint (`↑ Continued from Part N-1` / `↑ 接第 N-1 部分`) and chain reply anchors to the prior card's `om_` message ID in non-thread chats; static/simplified fallbacks and `200860` panel condensation surface explicit grey footer notices (`EL_FOOTER_NOTE`).
+- **Opt-in Feishu Docx overflow export (`docx_overflow_enabled`, default `false`)**: Standalone/Cron reports exceeding a single card can optionally export full Markdown to a Feishu Docx (`docx_export.py`, optional `docx:document` scope) and deliver one summary card with an `open_url` button, falling back cleanly to multi-card splitting on any error.
+
+### Changed & Refactored
+- **Pooled async HTTP multipart uploads & CI**: Added `.github/workflows/ci.yml` (`unittest`), removed unused `pytest` dev deps from `pyproject.toml`, and migrated `media.py` image/file uploads to `FeishuTransport.upload_multipart(...)` on pooled `httpx` (eliminating the sync `_SDK_UPLOAD_LOCK` bottleneck while keeping SDK fallback for legacy mocks).
+- **Restrained flat-module extraction & O(K log N) fence indexing**: Extracted pure helpers into `stream_text.py`, `split_delivery.py`, and `inbound_gating.py` (100% re-exported for compatibility); introduced `_FencePrefixIndex` (`bisect`), `SegmentView`, `LivePanelState`, `_OutboundIntent`, public `card_budget` fence/table helpers + `find_duplicate_element_ids`, and unified budget-fitting/callback-replay helpers.
+
 ### Fixed & Hardened
 - **Untrusted image URLs could exhaust gateway memory**: remote downloads follow redirects by hand without reading intermediate bodies, ask for `identity` encoding, bound single-layer `gzip`/`deflate` decompression to the byte cap while refusing stacked/unknown encodings, and share a 60s deadline.
 - **Streamed replies**: long answers after a tool round are no longer shown twice; a failed final write sends only the unseen tail; a failed first card create no longer yields three messages; the thinking panel settles after finalize; the card table limit and code fences hold with `inline_tool_chips`; the completion notice waits for pending approval/clarify prompts; `streaming_mode` close is retried and panel writes back off.

@@ -165,6 +165,7 @@ def build_stop_button_bar(
 def build_streaming_card(
     *,
     title: Optional[str] = None,
+    subtitle: Optional[str] = None,
     template: str = "blue",
     status_text: Optional[str] = None,
     body_text: str = "",
@@ -215,10 +216,13 @@ def build_streaming_card(
         },
     }
     if title:
-        card["header"] = {
+        header: dict[str, Any] = {
             "title": {"tag": "plain_text", "content": title[:100]},
             "template": template,
         }
+        if subtitle and subtitle.strip():
+            header["subtitle"] = {"tag": "plain_text", "content": subtitle.strip()[:100]}
+        card["header"] = header
     return sanitize_card_schema2(card)
 
 
@@ -556,11 +560,14 @@ def build_static_card(
     markdown_text: str,
     *,
     title: Optional[str] = None,
+    subtitle: Optional[str] = None,
     template: str = "blue",
     footer_note: Optional[str] = None,
     summary: Optional[str] = None,
     prepare_markdown: bool = True,
     width_mode: str = "fill",
+    action_url: Optional[str] = None,
+    action_label: Optional[str] = None,
 ) -> dict[str, Any]:
     """Build a standalone static Schema 2.0 card dict."""
     content = prepare_card_markdown(markdown_text, escape_tags=True) if prepare_markdown else (markdown_text or " ")
@@ -571,6 +578,39 @@ def build_static_card(
             "content": content or " ",
         }
     ]
+    if action_url and str(action_url).strip().startswith(("https://", "http://")):
+        btn_url = str(action_url).strip()
+        btn_label = str(action_label or "Open Link").strip()[:40] or "Open Link"
+        elements.append(
+            {
+                "tag": "column_set",
+                "element_id": validate_element_id("doc_link_bar"),
+                "flex_mode": "bisect",
+                "horizontal_spacing": "8px",
+                "columns": [
+                    {
+                        "tag": "column",
+                        "width": "weighted",
+                        "weight": 1,
+                        "elements": [
+                            {
+                                "tag": "button",
+                                "element_id": validate_element_id("doc_link_btn"),
+                                "width": "fill",
+                                "type": "primary",
+                                "text": {"tag": "plain_text", "content": btn_label},
+                                "behaviors": [
+                                    {
+                                        "type": "open_url",
+                                        "default_url": btn_url,
+                                    }
+                                ],
+                            }
+                        ],
+                    }
+                ],
+            }
+        )
     if footer_note:
         safe_footer = prepare_card_markdown(
             re.sub(r"<(?=\d)", "≤", footer_note), max_tables=0, allow_mentions=False, escape_tags=True
@@ -598,10 +638,13 @@ def build_static_card(
         },
     }
     if title:
-        card["header"] = {
+        header: dict[str, Any] = {
             "title": {"tag": "plain_text", "content": title[:100]},
             "template": template,
         }
+        if subtitle and subtitle.strip():
+            header["subtitle"] = {"tag": "plain_text", "content": subtitle.strip()[:100]}
+        card["header"] = header
     return sanitize_card_schema2(card)
 
 
@@ -612,6 +655,8 @@ def build_cron_card(
     status: str = "info",
     timestamp: Optional[str] = None,
     lang: Optional[str] = None,
+    doc_url: Optional[str] = None,
+    doc_button_label: Optional[str] = None,
 ) -> dict[str, Any]:
     """Build a Cron / standalone delivery Schema 2.0 card."""
     normalized = str(status or "info").lower()
@@ -630,6 +675,8 @@ def build_cron_card(
         template=template,
         footer_note=t("cron_delivered_at", lang, ts=ts),
         summary=_clean_summary_text(body_markdown) if body_markdown else resolved_title,
+        action_url=doc_url,
+        action_label=doc_button_label or (t("standalone_docx_open_button", lang) if doc_url else None),
     )
 
 

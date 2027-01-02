@@ -666,6 +666,10 @@ class FeishuTransport:
             self._token_expires_at = time.monotonic() + max(60, expire_s - 300)
             return token
 
+    async def get_tenant_access_token(self, *, force_refresh: bool = False) -> str:
+        """Public accessor returning a cached or freshly fetched tenant_access_token."""
+        return await self._get_tenant_access_token(force_refresh=force_refresh)
+
     async def aclose(self) -> None:
         """Close the persistent httpx AsyncClient pool."""
         http = self._http_client
