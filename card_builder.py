@@ -372,9 +372,10 @@ def _clean_summary_text(summary: str) -> str:
 
 def _sanitize_inline_code(value: str, *, max_len: int = 120) -> str:
     """Sanitize untrusted text for safe interpolation inside single-backtick inline code."""
-    cleaned = " ".join(str(value or "").replace("`", "'").split())[:max_len]
+    cleaned = " ".join(str(value or "").replace("`", "'").split())
     cleaned = neutralize_invalid_user_tags(cleaned, allow_mentions=False)
-    return escape_lark_tag_openers(cleaned)
+    cleaned = escape_lark_tag_openers(cleaned)
+    return cleaned[:max_len]
 
 
 def _clean_header_title(title: str, *, max_len: Optional[int] = None) -> str:

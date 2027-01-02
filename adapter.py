@@ -2734,16 +2734,24 @@ class FeishuCard2Adapter(BasePlatformAdapter):
                 return
             claimed_dedup.append(message_id)
 
+        dispatched = False
         try:
-            await self._process_claimed_ws_message(data, event_obj, message, sender, message_id, earlier, lane)
+            evt = await self._prepare_claimed_ws_message(data, event_obj, message, sender, message_id, earlier, lane)
+            if evt is None:
+                return
+            dispatched = True
+            await self.handle_message(evt)
         except Exception:
-            discard = getattr(self._dedup, "discard", None)
-            if callable(discard):
-                for key in claimed_dedup:
-                    discard(key)
+            # Roll back dedup claims ONLY if we failed before handing off to handle_message
+            # (preserve at-most-once once the host/agent may have produced side effects).
+            if not dispatched:
+                discard = getattr(self._dedup, "discard", None)
+                if callable(discard):
+                    for key in claimed_dedup:
+                        discard(key)
             raise
 
-    async def _process_claimed_ws_message(
+    async def _prepare_claimed_ws_message(
         self,
         data: Any,
         event_obj: Any,
@@ -2752,7 +2760,7 @@ class FeishuCard2Adapter(BasePlatformAdapter):
         message_id: str,
         earlier: list[asyncio.Future],
         lane: Optional[list[asyncio.Future]],
-    ) -> None:
+    ) -> Optional[MessageEvent]:
         sender_type = str(getattr(sender, "sender_type", "") or "").lower()
         sender_id_obj = getattr(sender, "sender_id", None)
         sender_open_id = str(getattr(sender_id_obj, "open_id", "") or "").strip()
@@ -2956,7 +2964,7 @@ class FeishuCard2Adapter(BasePlatformAdapter):
                     _INBOUND_ORDER_WAIT_S,
                     message_id,
                 )
-        await self.handle_message(evt)
+        return evt
 
     async def _fetch_quoted_message_context(
         self,

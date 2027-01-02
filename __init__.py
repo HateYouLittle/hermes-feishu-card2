@@ -10,6 +10,7 @@ from __future__ import annotations
 import dataclasses
 import re
 import sys
+import threading
 import types
 from pathlib import Path
 from typing import Any, Callable, Optional
@@ -44,16 +45,17 @@ def _config_getter_slot_key() -> tuple[str, str]:
     return _CONFIG_GETTER_SLOT_KEY
 
 
+_RUNTIME_BRIDGE_LOCK = threading.Lock()
+
+
 def _get_config_getter_slot() -> dict[tuple[str, str], Optional[Callable[[str, Any], Any]]]:
-    bridge = sys.modules.get(_RUNTIME_STATE_MODULE)
-    if bridge is None:
-        bridge = types.ModuleType(_RUNTIME_STATE_MODULE)
-        sys.modules[_RUNTIME_STATE_MODULE] = bridge
-    slots = getattr(bridge, "config_getters", None)
-    if not isinstance(slots, dict):
-        slots = {}
-        bridge.config_getters = slots  # type: ignore[attr-defined]
-    return slots
+    with _RUNTIME_BRIDGE_LOCK:
+        bridge = sys.modules.setdefault(_RUNTIME_STATE_MODULE, types.ModuleType(_RUNTIME_STATE_MODULE))
+        slots = getattr(bridge, "config_getters", None)
+        if not isinstance(slots, dict):
+            slots = {}
+            bridge.config_getters = slots  # type: ignore[attr-defined]
+        return slots
 
 
 _HOOK_NAMES = (

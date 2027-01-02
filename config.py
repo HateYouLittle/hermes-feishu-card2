@@ -270,7 +270,7 @@ def normalize_domain(value: Any) -> str:
         return DEFAULT_DOMAIN
     logger.warning(
         "[feishu_card2] Unrecognized domain %r; falling back to %r",
-        token[:64],
+        _redact_url_for_log(token) if ("@" in token or "://" in token or token.startswith("//")) else token[:64],
         DEFAULT_DOMAIN,
     )
     return DEFAULT_DOMAIN
@@ -469,10 +469,13 @@ def resolve_behavior_settings(
 
 def check_requirements() -> bool:
     """Read-only probe checking that required runtime deps are importable without side effects."""
-    return all(
-        importlib.util.find_spec(pkg) is not None
-        for pkg in ("lark_oapi", "httpx", "requests", "websockets")
-    )
+    for pkg in ("lark_oapi", "httpx", "requests", "websockets"):
+        try:
+            if importlib.util.find_spec(pkg) is None:
+                return False
+        except (ValueError, ImportError):
+            return False
+    return True
 
 
 def validate_config(config: Any) -> bool:

@@ -1945,7 +1945,8 @@ class CardStreamSession:
             cleaned_ok = False
             logger.warning("[feishu_card2] footer finalize cleanup failed (card=%s): %s", self.card_id, exc)
         if not cleaned_ok and used:
-            self._hidden_panel_notice = prev_notice
+            # Keep only the used flag (never resurrect the transient notice text into later footers)
+            # so a subsequent virtual-id clear can still retry removing the grey element.
             self._hidden_panel_footer_used = True
 
     def _count_footer_tools(self) -> int:

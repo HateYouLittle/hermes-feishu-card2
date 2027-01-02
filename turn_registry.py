@@ -37,16 +37,14 @@ _RUNTIME_STATE_MODULE = "_hermes_feishu_card2_runtime_state"
 
 
 def _get_shared_global_state() -> dict[str, Any]:
-    bridge = sys.modules.get(_RUNTIME_STATE_MODULE)
-    if bridge is None:
-        bridge = types.ModuleType(_RUNTIME_STATE_MODULE)
-        sys.modules[_RUNTIME_STATE_MODULE] = bridge
-    states = getattr(bridge, "turn_registry_states", None)
-    if not isinstance(states, dict):
-        states = {}
-        bridge.turn_registry_states = states  # type: ignore[attr-defined]
-    slot_key = (__package__ or __name__, str(Path(__file__).resolve()))
-    return states.setdefault(slot_key, {})
+    with _HOOK_RUNTIME_LOCK:
+        bridge = sys.modules.setdefault(_RUNTIME_STATE_MODULE, types.ModuleType(_RUNTIME_STATE_MODULE))
+        states = getattr(bridge, "turn_registry_states", None)
+        if not isinstance(states, dict):
+            states = {}
+            bridge.turn_registry_states = states  # type: ignore[attr-defined]
+        slot_key = (__package__ or __name__, str(Path(__file__).resolve()))
+        return states.setdefault(slot_key, {})
 
 
 class TurnContextRegistry:

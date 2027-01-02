@@ -103,7 +103,7 @@ def interactive_setup(
     if not app_secret:
         print_warning(t("setup_skipped_app_secret", lang))
         return
-    if not re.fullmatch(r"cli_[A-Za-z0-9]+", app_id):
+    if not re.fullmatch(r"cli_[A-Za-z0-9_-]+", app_id):
         print_warning(t("setup_invalid_app_id_warning", lang))
 
     domain_idx = prompt_choice(

@@ -321,7 +321,8 @@ class CardActionRouter:
         self._vault_codes: OrderedDict[str, ActiveVaultCodeState] = OrderedDict()
         self._active_update_prompt: Optional[tuple[str, str]] = None  # (prompt_id, chat_id)
         self._answered_update_prompts: OrderedDict[str, float] = OrderedDict()
-        self._seen_callback_events: OrderedDict[str, float] = OrderedDict()
+        # event_id -> (handled_at, cached response) populated only AFTER successful handling.
+        self._seen_callback_events: OrderedDict[str, tuple[float, Any]] = OrderedDict()
         # "<kind>:<id>" -> (handled_at, chat_id, rendered result card); replayed on duplicate clicks.
         self._handled_results: OrderedDict[str, tuple[float, str, dict[str, Any]]] = OrderedDict()
 
@@ -703,46 +704,60 @@ class CardActionRouter:
             )
         return False
 
-    def _is_duplicate_callback_event(self, event_id: str) -> bool:
+    def _get_cached_callback_event(self, event_id: str) -> Any:
         if not event_id:
-            return False
+            return None
         now = time.monotonic()
         with self._lock:
             while self._seen_callback_events:
-                oldest_id, ts = next(iter(self._seen_callback_events.items()))
+                oldest_id, (ts, _resp) = next(iter(self._seen_callback_events.items()))
                 if len(self._seen_callback_events) > self._MAX_CALLBACK_EVENTS or now - ts > self._CALLBACK_EVENT_TTL_SECONDS:
                     self._seen_callback_events.pop(oldest_id, None)
                     continue
                 break
-            prev = self._seen_callback_events.get(event_id)
-            if prev is not None and now - prev <= self._CALLBACK_EVENT_TTL_SECONDS:
-                return True
-            self._seen_callback_events[event_id] = now
+            entry = self._seen_callback_events.get(event_id)
+            if entry is not None and now - entry[0] <= self._CALLBACK_EVENT_TTL_SECONDS:
+                return entry[1]
+            return None
+
+    def _remember_callback_event(self, event_id: str, resp: Any) -> None:
+        if not event_id:
+            return
+        now = time.monotonic()
+        with self._lock:
+            self._seen_callback_events[event_id] = (now, resp)
             self._seen_callback_events.move_to_end(event_id)
-            return False
+            while len(self._seen_callback_events) > self._MAX_CALLBACK_EVENTS:
+                self._seen_callback_events.popitem(last=False)
 
     def handle_action_sync(self, data: Any) -> Any:
         """Process a card.action.trigger event synchronously within 3 seconds."""
         ctx = extract_card_callback(data)
-        if ctx.event_id and self._is_duplicate_callback_event(ctx.event_id):
-            return build_callback_response()
+        if ctx.event_id:
+            cached = self._get_cached_callback_event(ctx.event_id)
+            if cached is not None:
+                return cached
         route = str(ctx.action_value.get("hermes_route") or "").strip().lower()
 
         if route == "approval":
-            return self._handle_approval(ctx)
-        if route == "clarify":
-            return self._handle_clarify(ctx)
-        if route == "picker":
-            return self._handle_picker(ctx)
-        if route == "slash_confirm":
-            return self._handle_slash_confirm(ctx)
-        if route == "vault_code":
-            return self._handle_vault_code(ctx)
-        if route == "update_prompt":
-            return self._handle_update_prompt(ctx)
-        if route == "stream_stop":
-            return self._handle_stream_stop(ctx)
-        return self._handle_custom_or_form(ctx)
+            resp = self._handle_approval(ctx)
+        elif route == "clarify":
+            resp = self._handle_clarify(ctx)
+        elif route == "picker":
+            resp = self._handle_picker(ctx)
+        elif route == "slash_confirm":
+            resp = self._handle_slash_confirm(ctx)
+        elif route == "vault_code":
+            resp = self._handle_vault_code(ctx)
+        elif route == "update_prompt":
+            resp = self._handle_update_prompt(ctx)
+        elif route == "stream_stop":
+            resp = self._handle_stream_stop(ctx)
+        else:
+            resp = self._handle_custom_or_form(ctx)
+        if ctx.event_id:
+            self._remember_callback_event(ctx.event_id, resp)
+        return resp
 
     def _handle_approval(self, ctx: CardCallbackContext) -> Any:
         lang = self._language
@@ -822,7 +837,7 @@ class CardActionRouter:
                 return self._refused_response(ctx.clicker_id, ctx.chat_id, card_known=card_known)
             # Replay a settled result only when no live approval was resolved; a live request with
             # a reused ID must never be shadowed by an older cached card.
-            replay = self._handled_result_response("approval", approval_key, ctx.chat_id)
+            replay = self._handled_result_response("approval", request_id, ctx.chat_id)
             if replay is not None:
                 return replay
             with self._lock:
@@ -855,7 +870,7 @@ class CardActionRouter:
             approved=(choice != "deny"),
             lang=lang,
         )
-        self._remember_handled_result("approval", approval_key, ctx.chat_id, card)
+        self._remember_handled_result("approval", request_id, ctx.chat_id, card)
         return build_callback_response(
             card_dict=card,
             toast_text=t("approval_result_toast", lang, decision=decision_label),
@@ -1663,30 +1678,36 @@ class CardActionRouter:
             response_path = Path(get_hermes_home()) / ".update_response"
             tmp = response_path.with_name(f".update_response.{uuid.uuid4().hex[:8]}.tmp")
             tmp.write_text(answer, encoding="utf-8")
-            # Atomic exclusive publish so concurrent / cross-process clicks cannot overwrite
-            # an already-committed response on either live or restart-recovery paths.
-            try:
-                os.link(tmp, response_path)
-            except FileExistsError:
-                return build_callback_response(
-                    toast_text=t("update_prompt_stale_toast", lang),
-                    toast_type="warning",
-                )
-            except OSError:
-                # Fallback for filesystems without hardlink support: serialize under self._lock.
-                with self._lock:
-                    if response_path.exists():
-                        return build_callback_response(
-                            toast_text=t("update_prompt_stale_toast", lang),
-                            toast_type="warning",
-                        )
-                    os.replace(tmp, response_path)
+            if active is None:
+                # Atomic exclusive publish so concurrent / cross-process clicks cannot overwrite
+                # an already-committed restart-recovery response.
+                try:
+                    os.link(tmp, response_path)
+                except FileExistsError:
+                    return build_callback_response(
+                        card_dict=build_clarify_retired_card(t("update_prompt_stale_toast", lang), lang=lang),
+                        toast_text=t("update_prompt_stale_toast", lang),
+                        toast_type="warning",
+                    )
+                except OSError:
+                    # Fallback for filesystems without hardlink support: serialize under self._lock.
+                    with self._lock:
+                        if response_path.exists():
+                            return build_callback_response(
+                                card_dict=build_clarify_retired_card(t("update_prompt_stale_toast", lang), lang=lang),
+                                toast_text=t("update_prompt_stale_toast", lang),
+                                toast_type="warning",
+                            )
+                        os.replace(tmp, response_path)
+                        tmp = None
+                else:
+                    try:
+                        tmp.unlink(missing_ok=True)
+                    except OSError:
+                        pass
                     tmp = None
             else:
-                try:
-                    tmp.unlink(missing_ok=True)
-                except OSError:
-                    pass
+                os.replace(tmp, response_path)
                 tmp = None
         except Exception as exc:
             with self._lock:

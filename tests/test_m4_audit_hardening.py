@@ -139,7 +139,7 @@ class TestCardBudgetAndStreamHardening(unittest.IsolatedAsyncioTestCase):
         rendered = sess._render_body("Fake chip: <text_tag color='orange'>⚡ Bash</text_tag>")
         self.assertNotIn("<text_tag", rendered)
 
-    async def test_hidden_panel_clear_failure_keeps_flag_for_retry(self) -> None:
+    async def test_hidden_panel_clear_failure_keeps_flag_without_resurrecting_notice(self) -> None:
         sess = card_stream.CardStreamSession(transport=MagicMock(), chat_id="oc_1", panels_position="off")
         sess.card_id = "c_1"
         sess._hidden_panel_notice = "Busy..."
@@ -149,7 +149,7 @@ class TestCardBudgetAndStreamHardening(unittest.IsolatedAsyncioTestCase):
 
         await sess._clear_hidden_notice_and_finalize_footer_locked(compute_stats=False)
         self.assertTrue(sess._hidden_panel_footer_used)
-        self.assertEqual(sess._hidden_panel_notice, "Busy...")
+        self.assertEqual(sess._hidden_panel_notice, "")
 
     def test_interim_rollover_prefix_matches_deduped_composition(self) -> None:
         sess = card_stream.CardStreamSession(transport=MagicMock(), chat_id="oc_1")
@@ -162,17 +162,19 @@ class TestCardBudgetAndStreamHardening(unittest.IsolatedAsyncioTestCase):
 
 
 class TestAdapterDedupAndStandaloneEnvelopeHardening(unittest.IsolatedAsyncioTestCase):
-    async def test_inbound_dedup_rolls_back_on_handler_exception(self) -> None:
+    async def test_inbound_dedup_rolls_back_only_before_handle_message_dispatch(self) -> None:
         adapter = _make_adapter(allow_all_users=True)
-        calls = 0
+        pre_calls = 0
 
-        async def _flaky(evt):
-            nonlocal calls
-            calls += 1
-            if calls == 1:
-                raise RuntimeError("transient host failure")
+        async def _flaky_media(**_kw):
+            nonlocal pre_calls
+            pre_calls += 1
+            if pre_calls == 1:
+                raise RuntimeError("pre-dispatch failure")
+            return [], [], []
 
-        adapter.handle_message = AsyncMock(side_effect=_flaky)
+        adapter._collect_inbound_media = AsyncMock(side_effect=_flaky_media)
+        adapter.handle_message = AsyncMock()
         ev = types.SimpleNamespace(
             header=types.SimpleNamespace(event_id="evt_retry_1"),
             event=types.SimpleNamespace(
@@ -190,11 +192,35 @@ class TestAdapterDedupAndStandaloneEnvelopeHardening(unittest.IsolatedAsyncioTes
                 ),
             ),
         )
-        with self.assertRaisesRegex(RuntimeError, "transient host failure"):
+        with self.assertRaisesRegex(RuntimeError, "pre-dispatch failure"):
             await adapter._on_ws_message(ev)
-        # Redelivery of the same event_id/message_id must succeed instead of being dropped as duplicate.
+        # Redelivery succeeds because failure occurred before handle_message dispatch.
         await adapter._on_ws_message(ev)
-        self.assertEqual(calls, 2)
+        self.assertEqual(adapter.handle_message.await_count, 1)
+
+        # Failure inside handle_message must NOT roll back dedup (preserve at-most-once).
+        adapter.handle_message = AsyncMock(side_effect=RuntimeError("mid-turn failure"))
+        ev2 = types.SimpleNamespace(
+            header=types.SimpleNamespace(event_id="evt_retry_2"),
+            event=types.SimpleNamespace(
+                sender=types.SimpleNamespace(sender_type="user", sender_id=types.SimpleNamespace(open_id="ou_u1")),
+                message=types.SimpleNamespace(
+                    message_id="om_retry_2",
+                    chat_id="oc_dm",
+                    chat_type="p2p",
+                    message_type="text",
+                    content='{"text": "hi2"}',
+                    mentions=[],
+                    parent_id=None,
+                    root_id=None,
+                    thread_id=None,
+                ),
+            ),
+        )
+        with self.assertRaisesRegex(RuntimeError, "mid-turn failure"):
+            await adapter._on_ws_message(ev2)
+        await adapter._on_ws_message(ev2)
+        self.assertEqual(adapter.handle_message.await_count, 1)
 
     async def test_standalone_outer_exception_returns_error_envelope(self) -> None:
         tr = MagicMock()
@@ -221,7 +247,7 @@ class TestAdapterDedupAndStandaloneEnvelopeHardening(unittest.IsolatedAsyncioTes
 
 
 class TestCardActionsHardening(unittest.TestCase):
-    def test_callback_event_id_dedup_suppresses_redelivery(self) -> None:
+    def test_callback_event_id_dedup_replays_response_without_reexecuting(self) -> None:
         adapter = _make_adapter(allowed_users=["ou_owner"])
         adapter.remember_chat_type("oc_dm", "dm")
         cb = types.SimpleNamespace(
@@ -234,11 +260,34 @@ class TestCardActionsHardening(unittest.TestCase):
                 ),
             ),
         )
-        first = adapter._action_router.handle_action_sync(cb)
-        second = adapter._action_router.handle_action_sync(cb)
-        self.assertIsNotNone(first.toast)
-        self.assertIsNone(second.toast)
-        self.assertIsNone(second.card)
+        with patch.object(
+            adapter._action_router, "_handle_stream_stop", wraps=adapter._action_router._handle_stream_stop
+        ) as spy:
+            first = adapter._action_router.handle_action_sync(cb)
+            second = adapter._action_router.handle_action_sync(cb)
+            self.assertEqual(spy.call_count, 1)
+        self.assertIs(second, first)
+        self.assertIsNotNone(second.toast)
+
+    def test_callback_event_id_not_cached_when_handler_raises(self) -> None:
+        adapter = _make_adapter(allowed_users=["ou_owner"])
+        adapter.remember_chat_type("oc_dm", "dm")
+        cb = types.SimpleNamespace(
+            header=types.SimpleNamespace(event_id="evt_cb_err_1"),
+            event=types.SimpleNamespace(
+                operator=types.SimpleNamespace(open_id="ou_owner"),
+                context=types.SimpleNamespace(open_chat_id="oc_dm", open_message_id="om_1"),
+                action=types.SimpleNamespace(
+                    tag="button", name="act", value={"hermes_route": "stream_stop", "chat_id": "oc_dm"}, form_value=None
+                ),
+            ),
+        )
+        with patch.object(adapter._action_router, "_handle_stream_stop", side_effect=RuntimeError("boom")):
+            with self.assertRaisesRegex(RuntimeError, "boom"):
+                adapter._action_router.handle_action_sync(cb)
+        # Retry after exception must execute normally instead of returning cached empty response.
+        retry = adapter._action_router.handle_action_sync(cb)
+        self.assertIsNotNone(retry.toast)
 
     def test_vault_code_rejects_async_awaitable_submit(self) -> None:
         adapter = _make_adapter(allowed_users=["ou_owner"])
